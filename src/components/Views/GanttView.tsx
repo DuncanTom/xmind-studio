@@ -19,7 +19,8 @@ interface GanttViewProps {
   sheet: Sheet;
   selected: SelectedEntity;
   onSelect: (id: string) => void;
-  onUpdateTask: (id: string, patch: Partial<TopicTask>, enable?: boolean) => void;
+  onCheckpoint: () => void;
+  onUpdateTask: (id: string, patch: Partial<TopicTask>, enable?: boolean, transient?: boolean) => void;
   onToast: (msg: string) => void;
 }
 
@@ -32,10 +33,13 @@ const PRIORITY_COLORS: Record<string, string> = {
 
 const ROW_H = 36;
 
-export const GanttView: React.FC<GanttViewProps> = ({ sheet, selected, onSelect, onUpdateTask, onToast }) => {
+export const GanttView: React.FC<GanttViewProps> = ({ sheet, selected, onSelect, onCheckpoint, onUpdateTask, onToast }) => {
   const [zoom, setZoom] = useState<ZoomMode>('day');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'done'>('all');
   const [assigneeFilter, setAssigneeFilter] = useState<string>('all');
+  const leftRef = useRef<HTMLDivElement>(null);
+  const rightRef = useRef<HTMLDivElement>(null);
+  const syncingScrollRef = useRef<'left' | 'right' | null>(null);
 
   const rollups = useMemo(() => computeTaskRollups(sheet.rootTopic), [sheet.rootTopic]);
   const allRows = useMemo(() => collectAllTopics(sheet), [sheet]);
@@ -88,6 +92,7 @@ export const GanttView: React.FC<GanttViewProps> = ({ sheet, selected, onSelect,
     startX: number;
     origStart: string;
     origEnd: string;
+    checkpointed?: boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -97,19 +102,24 @@ export const GanttView: React.FC<GanttViewProps> = ({ sheet, selected, onSelect,
       const deltaDays = Math.round((e.clientX - d.startX) / dayW);
       if (deltaDays === 0) return;
 
+      if (!d.checkpointed) {
+        onCheckpoint();
+        d.checkpointed = true;
+      }
+
       if (d.mode === 'move') {
         const nextS = addCalendarDays(d.origStart, deltaDays);
         const nextE = addCalendarDays(d.origEnd, deltaDays);
-        onUpdateTask(d.id, { startDate: nextS, endDate: nextE, durationDays: Math.max(1, diffCalendarDays(nextS, nextE)) });
+        onUpdateTask(d.id, { startDate: nextS, endDate: nextE, durationDays: Math.max(1, diffCalendarDays(nextS, nextE)) }, undefined, true);
       } else if (d.mode === 'start') {
         const nextS = addCalendarDays(d.origStart, deltaDays);
         if (nextS <= d.origEnd) {
-          onUpdateTask(d.id, { startDate: nextS, durationDays: Math.max(1, diffCalendarDays(nextS, d.origEnd)) });
+          onUpdateTask(d.id, { startDate: nextS, durationDays: Math.max(1, diffCalendarDays(nextS, d.origEnd)) }, undefined, true);
         }
       } else if (d.mode === 'end') {
         const nextE = addCalendarDays(d.origEnd, deltaDays);
         if (nextE >= d.origStart) {
-          onUpdateTask(d.id, { endDate: nextE, durationDays: Math.max(1, diffCalendarDays(d.origStart, nextE)) });
+          onUpdateTask(d.id, { endDate: nextE, durationDays: Math.max(1, diffCalendarDays(d.origStart, nextE)) }, undefined, true);
         }
       }
     };
@@ -122,7 +132,7 @@ export const GanttView: React.FC<GanttViewProps> = ({ sheet, selected, onSelect,
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
     };
-  }, [dayW, onUpdateTask]);
+  }, [dayW, onCheckpoint, onUpdateTask]);
 
   const rowIndexMap = useMemo(() => new Map(rows.map((r, i) => [r.topic.id, i])), [rows]);
 
@@ -203,7 +213,18 @@ export const GanttView: React.FC<GanttViewProps> = ({ sheet, selected, onSelect,
       </div>
 
       <div className="gantt-body">
-        <div className="gantt-left">
+        <div
+          ref={leftRef}
+          className="gantt-left"
+          onScroll={() => {
+            if (syncingScrollRef.current === 'right') return;
+            syncingScrollRef.current = 'left';
+            if (rightRef.current && leftRef.current) {
+              rightRef.current.scrollTop = leftRef.current.scrollTop;
+            }
+            requestAnimationFrame(() => { syncingScrollRef.current = null; });
+          }}
+        >
           <div className="gantt-header-cell">Task Hierarchy ({rows.length})</div>
           {rows.length === 0 ? (
             <div style={{ padding: 18, color: 'var(--chrome-muted)', fontSize: 12 }}>
@@ -244,7 +265,18 @@ export const GanttView: React.FC<GanttViewProps> = ({ sheet, selected, onSelect,
           )}
         </div>
 
-        <div className="gantt-right">
+        <div
+          ref={rightRef}
+          className="gantt-right"
+          onScroll={() => {
+            if (syncingScrollRef.current === 'left') return;
+            syncingScrollRef.current = 'right';
+            if (leftRef.current && rightRef.current) {
+              leftRef.current.scrollTop = rightRef.current.scrollTop;
+            }
+            requestAnimationFrame(() => { syncingScrollRef.current = null; });
+          }}
+        >
           <div style={{ width: gridWidth, position: 'relative', minHeight: '100%' }}>
             {/* Header Days */}
             <div className="gantt-timeline-header">

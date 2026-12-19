@@ -1,23 +1,33 @@
 import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import { Check } from 'lucide-react';
+import { Check, Upload } from 'lucide-react';
 import type { EncryptedEnvelope, MapTheme, ViewMode } from './types/mindmap';
 import {
   createInitialStudioState,
   saveWorkbookToStorage,
   studioReducer,
 } from './store/workbookStore';
-import { findTopic } from './store/treeHelpers';
+import { countTopicsInSheet, findTopic } from './store/treeHelpers';
+import {
+  countCompletedMilestones,
+  loadOnboardingState,
+  markMilestone,
+  saveOnboardingState,
+  type OnboardingMilestones,
+  type OnboardingState,
+} from './store/onboarding';
+import { computeTaskRollups, todayIso, addCalendarDays } from './utils/dates';
 import { resolveTheme } from './themes/presets';
 import { computeSheetLayout } from './layout/engine';
 import { importFile } from './io/importDocuments';
 import { importXmindFromBuffer } from './io/xmindFormat';
 import { uid } from './utils/ids';
-import { todayIso, addCalendarDays } from './utils/dates';
+import { createSheetFromTemplate } from './data/sampleWorkbook';
 
 import { Toolbar } from './components/Toolbar';
 import { SheetTabs } from './components/SheetTabs';
 import { MindMapCanvas } from './components/Canvas/MindMapCanvas';
-import { InspectorPanel } from './components/Inspector/InspectorPanel';
+import { ContextMenu, type ContextMenuState } from './components/Canvas/ContextMenu';
+import { InspectorPanel, type InspectorTab } from './components/Inspector/InspectorPanel';
 import { OutlinerView } from './components/Views/OutlinerView';
 import { GanttView } from './components/Views/GanttView';
 import { PitchMode } from './components/Views/PitchMode';
@@ -31,18 +41,32 @@ import { VersionHistoryModal } from './components/Modals/VersionHistoryModal';
 import { PasswordModal } from './components/Modals/PasswordModal';
 import { SmartImportModal } from './components/Modals/SmartImportModal';
 import { FindReplaceBar } from './components/Modals/FindReplaceBar';
+import { ShortcutsModal } from './components/Modals/ShortcutsModal';
+
+import { WelcomeModal } from './components/Onboarding/WelcomeModal';
+import { OnboardingTour } from './components/Onboarding/OnboardingTour';
+import { GettingStartedPopover } from './components/Onboarding/GettingStartedPopover';
 
 export default function App() {
   const [state, dispatch] = useReducer(studioReducer, undefined, () => createInitialStudioState());
   const [viewMode, setViewMode] = useState<ViewMode>('map');
   const [uiTheme, setUiTheme] = useState<'light' | 'dark'>('light');
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('map');
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
   const [relMode, setRelMode] = useState(false);
   const [shotMode, setShotMode] = useState(false);
   const [zenFocusBranch, setZenFocusBranch] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [draggingFile, setDraggingFile] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+
+  // Onboarding state
+  const [onboarding, setOnboarding] = useState<OnboardingState>(() => loadOnboardingState());
+  const [showWelcome, setShowWelcome] = useState<boolean>(() => !loadOnboardingState().welcomeDismissed);
+  const [tourActive, setTourActive] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
 
   // Modals
   const [modal, setModal] = useState<
@@ -52,6 +76,7 @@ export default function App() {
     | { kind: 'theme'; baseTheme?: MapTheme }
     | { kind: 'export' }
     | { kind: 'history' }
+    | { kind: 'shortcuts' }
     | { kind: 'password-encrypt' }
     | { kind: 'password-decrypt'; envelope: EncryptedEnvelope }
     | { kind: 'smart'; tab: 'templates' | 'text' }
@@ -61,22 +86,63 @@ export default function App() {
   const mergeInputRef = useRef<HTMLInputElement>(null);
   const attachInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const cameraRef = useRef<{ fitToScreen: () => void; centerRoot: () => void } | null>(null);
+  const dragCounterRef = useRef(0);
+  const quotaWarnedRef = useRef(false);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
   }, []);
 
+  const recordMilestone = useCallback((key: keyof OnboardingMilestones) => {
+    setOnboarding((prev) => markMilestone(prev, key));
+  }, []);
+
+  const dismissWelcome = useCallback(() => {
+    setShowWelcome(false);
+    setOnboarding((prev) => {
+      const next = { ...prev, welcomeDismissed: true };
+      saveOnboardingState(next);
+      return next;
+    });
+  }, []);
+
+  const startTour = useCallback(() => {
+    dismissWelcome();
+    setGuideOpen(false);
+    setModal(null);
+    setViewMode('map');
+    setTourActive(true);
+  }, [dismissWelcome]);
+
+  const finishTour = useCallback(() => {
+    setTourActive(false);
+    setOnboarding((prev) => {
+      const next = { ...prev, welcomeDismissed: true, tourCompleted: true };
+      saveOnboardingState(next);
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 2600);
+    const t = setTimeout(() => setToast(null), 2800);
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Persist workbook automatically
+  // Persist workbook automatically with quota safety warning
   useEffect(() => {
-    const t = setTimeout(() => saveWorkbookToStorage(state.workbook), 250);
+    const t = setTimeout(() => {
+      const res = saveWorkbookToStorage(state.workbook);
+      if (!res.ok && res.quotaExceeded && !quotaWarnedRef.current) {
+        quotaWarnedRef.current = true;
+        showToast('Browser storage is full — export .xmind to keep a backup.');
+      } else if (res.ok) {
+        quotaWarnedRef.current = false;
+      }
+    }, 280);
     return () => clearTimeout(t);
-  }, [state.workbook]);
+  }, [state.workbook, showToast]);
 
   const activeSheet = useMemo(
     () => state.workbook.sheets.find((s) => s.id === state.workbook.activeSheetId) ?? state.workbook.sheets[0],
@@ -93,22 +159,60 @@ export default function App() {
     [activeSheet, activeTheme],
   );
 
+  const sheetTopicCount = useMemo(() => countTopicsInSheet(activeSheet), [activeSheet]);
+  const rootRollup = useMemo(() => computeTaskRollups(activeSheet.rootTopic).get(activeSheet.rootTopic.id), [activeSheet.rootTopic]);
+  const guideStats = useMemo(() => countCompletedMilestones(onboarding), [onboarding]);
+
   const selectedTopicId = state.selected?.kind === 'topic' ? state.selected.id : null;
   const selectedTopic = useMemo(
     () => (selectedTopicId ? findTopic(activeSheet, selectedTopicId)?.topic ?? null : null),
     [activeSheet, selectedTopicId],
   );
 
-  // Sync editing newly created topic on canvas
+  const contextTopicFound = useMemo(
+    () => (contextMenu?.kind === 'topic' && contextMenu.topicId ? findTopic(activeSheet, contextMenu.topicId) : null),
+    [activeSheet, contextMenu],
+  );
+
+  // Track newly created topics -> inline edit on canvas
   const prevCreatedRef = useRef<string | null>(null);
   useEffect(() => {
     if (state.lastCreatedTopicId && state.lastCreatedTopicId !== prevCreatedRef.current) {
       prevCreatedRef.current = state.lastCreatedTopicId;
+      recordMilestone('addedSubtopic');
       if (viewMode === 'map' || viewMode === 'zen') {
         setEditingTopicId(state.lastCreatedTopicId);
       }
     }
-  }, [state.lastCreatedTopicId, viewMode]);
+  }, [state.lastCreatedTopicId, viewMode, recordMilestone]);
+
+  const handleSetViewMode = useCallback(
+    (mode: ViewMode) => {
+      setViewMode(mode);
+      if (mode !== 'map') recordMilestone('triedView');
+    },
+    [recordMilestone],
+  );
+
+  const handleImportFile = useCallback(
+    async (file: File) => {
+      try {
+        const res = await importFile(file);
+        if (res.kind === 'encrypted') {
+          setModal({ kind: 'password-decrypt', envelope: res.envelope });
+        } else if (res.kind === 'workbook') {
+          dispatch({ type: 'LOAD_WORKBOOK', workbook: res.workbook });
+          showToast(`Loaded workbook "${res.workbook.title}"`);
+        } else {
+          dispatch({ type: 'MERGE_SHEETS', sheets: res.sheets });
+          showToast(`Imported ${res.sheets.length} sheet(s) from ${file.name}`);
+        }
+      } catch (err) {
+        showToast(`Import failed: ${(err as Error).message}`);
+      }
+    },
+    [showToast],
+  );
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -133,6 +237,10 @@ export default function App() {
         return;
       }
       if (e.key === 'Escape') {
+        if (tourActive) return; // Handled by OnboardingTour
+        if (showWelcome) { dismissWelcome(); return; }
+        if (contextMenu) { setContextMenu(null); return; }
+        if (guideOpen) { setGuideOpen(false); return; }
         if (modal) { setModal(null); return; }
         if (findOpen) { setFindOpen(false); return; }
         if (relMode) { setRelMode(false); return; }
@@ -140,7 +248,14 @@ export default function App() {
         if (viewMode === 'zen') { setViewMode('map'); return; }
       }
 
-      if (inInput || modal || viewMode === 'outliner' || viewMode === 'pitch') return;
+      if (inInput || modal || tourActive || showWelcome || viewMode === 'outliner' || viewMode === 'pitch') return;
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setModal({ kind: 'shortcuts' });
+        return;
+      }
+
       if (!selectedTopicId) return;
 
       if (e.key === 'Tab') {
@@ -203,54 +318,57 @@ export default function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [modal, findOpen, relMode, shotMode, viewMode, selectedTopicId, state.selected, layout, showToast]);
+  }, [modal, findOpen, relMode, shotMode, viewMode, selectedTopicId, state.selected, layout, showToast, tourActive, showWelcome, dismissWelcome, contextMenu, guideOpen]);
 
-  const handleToggleTask = () => {
-    if (!selectedTopicId || !selectedTopic) return;
-    if (selectedTopic.task?.enabled) {
-      dispatch({ type: 'UPDATE_TASK', topicId: selectedTopicId, patch: {}, enable: false });
+  const handleToggleTask = useCallback((topicId?: string) => {
+    const id = topicId ?? selectedTopicId;
+    if (!id) return;
+    const topic = findTopic(activeSheet, id)?.topic;
+    if (!topic) return;
+    if (topic.task?.enabled) {
+      dispatch({ type: 'UPDATE_TASK', topicId: id, patch: {}, enable: false });
       showToast('Task removed from topic');
     } else {
       const start = todayIso();
       dispatch({
         type: 'UPDATE_TASK',
-        topicId: selectedTopicId,
+        topicId: id,
         enable: true,
         patch: { startDate: start, endDate: addCalendarDays(start, 3), durationDays: 3, progress: 0, priority: 'medium' },
       });
       showToast('Task enabled — visible in Gantt Chart');
     }
-  };
+  }, [activeSheet, selectedTopicId, showToast]);
 
-  const handleFormatPainter = () => {
-    if (!selectedTopicId) return;
+  const handleFormatPainter = useCallback((topicId?: string) => {
+    const id = topicId ?? selectedTopicId;
+    if (!id) return;
     if (state.copiedStyle) {
-      dispatch({ type: 'PASTE_STYLE', topicId: selectedTopicId });
+      dispatch({ type: 'PASTE_STYLE', topicId: id });
       showToast('Style applied!');
     } else {
-      dispatch({ type: 'COPY_STYLE', topicId: selectedTopicId });
-      showToast('Style copied — select another topic and click Format Painter again');
+      dispatch({ type: 'COPY_STYLE', topicId: id });
+      showToast('Style copied — select another topic and apply Format Painter');
     }
-  };
+  }, [selectedTopicId, state.copiedStyle, showToast]);
+
+  const handleToggleCallout = useCallback((topicId?: string) => {
+    const id = topicId ?? selectedTopicId;
+    if (!id) return;
+    const topic = findTopic(activeSheet, id)?.topic;
+    if (!topic) return;
+    dispatch({
+      type: 'SET_CALLOUT',
+      topicId: id,
+      callout: topic.callout ? undefined : { id: uid('co'), text: 'Key note', fill: '#FFF7E8', textColor: '#78350F' },
+    });
+  }, [activeSheet, selectedTopicId]);
 
   const handleImportFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    try {
-      const res = await importFile(file);
-      if (res.kind === 'encrypted') {
-        setModal({ kind: 'password-decrypt', envelope: res.envelope });
-      } else if (res.kind === 'workbook') {
-        dispatch({ type: 'LOAD_WORKBOOK', workbook: res.workbook });
-        showToast(`Loaded workbook "${res.workbook.title}"`);
-      } else {
-        dispatch({ type: 'MERGE_SHEETS', sheets: res.sheets });
-        showToast(`Imported ${res.sheets.length} sheet(s) from ${file.name}`);
-      }
-    } catch (err) {
-      showToast(`Import failed: ${(err as Error).message}`);
-    }
+    await handleImportFile(file);
   };
 
   const handleMergeXmindChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -305,23 +423,84 @@ export default function App() {
     reader.readAsDataURL(file);
   };
 
+  const handleRegisterViewActions = useCallback((actions: { fitToScreen: () => void; centerRoot: () => void }) => {
+    cameraRef.current = actions;
+  }, []);
+
+  const handleCheckpoint = useCallback(() => {
+    dispatch({ type: 'COMMIT_CHECKPOINT' });
+  }, []);
+
+  const handleResetWorkbook = useCallback(() => {
+    if (window.confirm('Reset the workspace back to the starter workbook? Export a .xmind backup first if you want to save your edits.')) {
+      dispatch({ type: 'RESET_WORKBOOK' });
+      setViewMode('map');
+      showToast('Reset to starter workbook');
+    }
+  }, [showToast]);
+
+  // Drag-and-drop file import handlers
+  const handleWindowDragEnter = (e: React.DragEvent) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    dragCounterRef.current += 1;
+    setDraggingFile(true);
+  };
+  const handleWindowDragOver = (e: React.DragEvent) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+  };
+  const handleWindowDragLeave = (e: React.DragEvent) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+    if (dragCounterRef.current === 0) setDraggingFile(false);
+  };
+  const handleWindowDrop = async (e: React.DragEvent) => {
+    if (!e.dataTransfer.types.includes('Files')) return;
+    e.preventDefault();
+    dragCounterRef.current = 0;
+    setDraggingFile(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) await handleImportFile(file);
+  };
+
   const isZen = viewMode === 'zen';
 
   return (
-    <div className="studio-root" data-ui-theme={uiTheme}>
+    <div
+      className="studio-root"
+      data-ui-theme={uiTheme}
+      onDragEnter={handleWindowDragEnter}
+      onDragOver={handleWindowDragOver}
+      onDragLeave={handleWindowDragLeave}
+      onDrop={handleWindowDrop}
+    >
       {/* Hidden File Inputs */}
       <input ref={importInputRef} type="file" accept=".xmind,.md,.txt,.opml,.xml,.json,.xmindlock" hidden onChange={handleImportFileChange} />
       <input ref={mergeInputRef} type="file" accept=".xmind" hidden onChange={handleMergeXmindChange} />
       <input ref={attachInputRef} type="file" hidden onChange={handleAttachmentChange} />
       <input ref={imageInputRef} type="file" accept="image/*" hidden onChange={handleImageChange} />
 
-      {/* Top Studio Toolbar (hidden in ZEN & Pitch) */}
+      {/* Drag-and-drop import overlay */}
+      {draggingFile && (
+        <div className="dropzone-overlay">
+          <div className="dropzone-card">
+            <Upload size={28} color="#E84335" style={{ marginBottom: 8 }} />
+            <div style={{ fontWeight: 700, fontSize: 16 }}>Drop file to import</div>
+            <div style={{ fontSize: 12.5, color: 'var(--chrome-muted)', marginTop: 4 }}>
+              Supports .xmind, .md, .opml, .json, and encrypted .xmindlock
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Top Studio Toolbar */}
       {!isZen && viewMode !== 'pitch' && (
         <Toolbar
           workbookTitle={state.workbook.title}
           onRenameWorkbook={(title) => dispatch({ type: 'RENAME_WORKBOOK', title })}
           viewMode={viewMode}
-          onSetViewMode={(mode) => setViewMode(mode)}
+          onSetViewMode={handleSetViewMode}
           canUndo={state.past.length > 0}
           canRedo={state.future.length > 0}
           onUndo={() => dispatch({ type: 'UNDO' })}
@@ -336,22 +515,15 @@ export default function App() {
           shotMode={shotMode}
           onToggleShotMode={() => { setRelMode(false); setShotMode((v) => !v); }}
           hasCopiedStyle={Boolean(state.copiedStyle)}
-          onFormatPainter={handleFormatPainter}
+          onFormatPainter={() => handleFormatPainter()}
           hasPasswordHint={Boolean(state.workbook.passwordHint)}
           onAddChild={() => selectedTopicId && dispatch({ type: 'ADD_CHILD', parentId: selectedTopicId })}
           onAddSibling={() => selectedTopicId && dispatch({ type: 'ADD_SIBLING', topicId: selectedTopicId })}
           onAddFloating={() => dispatch({ type: 'ADD_FLOATING_TOPIC' })}
           onAddBoundary={() => selectedTopicId && dispatch({ type: 'ADD_BOUNDARY', topicId: selectedTopicId })}
           onAddSummary={() => selectedTopicId && dispatch({ type: 'ADD_SUMMARY', topicId: selectedTopicId })}
-          onToggleCallout={() => {
-            if (!selectedTopicId || !selectedTopic) return;
-            dispatch({
-              type: 'SET_CALLOUT',
-              topicId: selectedTopicId,
-              callout: selectedTopic.callout ? undefined : { id: uid('co'), text: 'Key note', fill: '#FFF7E8', textColor: '#78350F' },
-            });
-          }}
-          onToggleTask={handleToggleTask}
+          onToggleCallout={() => handleToggleCallout()}
+          onToggleTask={() => handleToggleTask()}
           onOpenEquation={() => selectedTopicId && setModal({ kind: 'equation' })}
           onOpenAudio={() => selectedTopicId && setModal({ kind: 'audio' })}
           onTriggerAttachment={() => attachInputRef.current?.click()}
@@ -360,10 +532,16 @@ export default function App() {
           onOpenTextToMap={() => setModal({ kind: 'smart', tab: 'text' })}
           onTriggerImport={() => importInputRef.current?.click()}
           onTriggerMerge={() => mergeInputRef.current?.click()}
-          onOpenExport={() => setModal({ kind: 'export' })}
+          onOpenExport={() => {
+            recordMilestone('openedExport');
+            setModal({ kind: 'export' });
+          }}
           onOpenHistory={() => setModal({ kind: 'history' })}
           onOpenPassword={() => setModal({ kind: 'password-encrypt' })}
           onOpenFind={() => setFindOpen(true)}
+          onOpenShortcuts={() => setModal({ kind: 'shortcuts' })}
+          onStartTour={startTour}
+          onResetWorkbook={handleResetWorkbook}
         />
       )}
 
@@ -403,6 +581,7 @@ export default function App() {
               onCommitEdit={(id, title) => {
                 dispatch({ type: 'UPDATE_TOPIC', topicId: id, patch: { title: title.trim() || 'Untitled' } });
                 setEditingTopicId(null);
+                recordMilestone('editedTopic');
               }}
               onToggleCollapse={(id) => dispatch({ type: 'TOGGLE_COLLAPSE', topicId: id })}
               onToggleTaskDone={(id, done) => dispatch({ type: 'UPDATE_TASK', topicId: id, patch: { done } })}
@@ -414,15 +593,21 @@ export default function App() {
               onReparent={(topicId, newParentId) => {
                 dispatch({ type: 'REPARENT_TOPIC', topicId, newParentId });
               }}
-              onMoveFreeOffset={(topicId, offset) =>
-                dispatch({ type: 'UPDATE_TOPIC', topicId, patch: { freeOffset: offset } })
+              onCheckpoint={handleCheckpoint}
+              onMoveFreeOffset={(topicId, offset, transient) =>
+                dispatch({ type: 'UPDATE_TOPIC', topicId, patch: { freeOffset: offset }, transient })
               }
               onAddRelationship={(sourceId, targetId) =>
                 dispatch({ type: 'ADD_RELATIONSHIP', sourceId, targetId })
               }
-              onUpdateRelationship={(relId, patch) =>
-                dispatch({ type: 'UPDATE_RELATIONSHIP', relId, patch })
+              onUpdateRelationship={(relId, patch, transient) =>
+                dispatch({ type: 'UPDATE_RELATIONSHIP', relId, patch, transient })
               }
+              onUpdateCallout={(topicId, callout) =>
+                dispatch({ type: 'SET_CALLOUT', topicId, callout })
+              }
+              onOpenContextMenu={(menu) => setContextMenu(menu)}
+              onRegisterViewActions={handleRegisterViewActions}
               onToast={showToast}
             />
           )}
@@ -432,7 +617,10 @@ export default function App() {
               sheet={activeSheet}
               selected={state.selected}
               onSelect={(id) => dispatch({ type: 'SELECT', entity: { kind: 'topic', id } })}
-              onUpdateTopic={(id, patch) => dispatch({ type: 'UPDATE_TOPIC', topicId: id, patch })}
+              onUpdateTopic={(id, patch) => {
+                dispatch({ type: 'UPDATE_TOPIC', topicId: id, patch });
+                if (patch.title !== undefined) recordMilestone('editedTopic');
+              }}
               onToggleTaskDone={(id, done) => dispatch({ type: 'UPDATE_TASK', topicId: id, patch: { done } })}
               onToggleCollapse={(id) => dispatch({ type: 'TOGGLE_COLLAPSE', topicId: id })}
               onAddChild={(parentId) => dispatch({ type: 'ADD_CHILD', parentId })}
@@ -453,7 +641,10 @@ export default function App() {
               sheet={activeSheet}
               selected={state.selected}
               onSelect={(id) => dispatch({ type: 'SELECT', entity: { kind: 'topic', id } })}
-              onUpdateTask={(id, patch, enable) => dispatch({ type: 'UPDATE_TASK', topicId: id, patch, enable })}
+              onCheckpoint={handleCheckpoint}
+              onUpdateTask={(id, patch, enable, transient) =>
+                dispatch({ type: 'UPDATE_TASK', topicId: id, patch, enable, transient })
+              }
               onToast={showToast}
             />
           )}
@@ -466,8 +657,13 @@ export default function App() {
             theme={activeTheme}
             selected={state.selected}
             filter={state.filter}
+            activeTab={inspectorTab}
+            onTabChange={setInspectorTab}
             onSetFilter={(filter) => dispatch({ type: 'SET_FILTER', filter })}
-            onUpdateSheet={(patch) => dispatch({ type: 'UPDATE_SHEET', patch })}
+            onUpdateSheet={(patch) => {
+              dispatch({ type: 'UPDATE_SHEET', patch });
+              if (patch.structure) recordMilestone('triedStructure');
+            }}
             onUpdateTopic={(id, patch) => dispatch({ type: 'UPDATE_TOPIC', topicId: id, patch })}
             onUpdateTopicStyle={(id, patch, reset) => dispatch({ type: 'UPDATE_TOPIC_STYLE', topicId: id, patch, reset })}
             onUpdateTask={(id, patch, enable) => dispatch({ type: 'UPDATE_TASK', topicId: id, patch, enable })}
@@ -493,16 +689,80 @@ export default function App() {
         )}
       </div>
 
-      {/* Bottom Sheet Tabs (hidden in ZEN & Pitch) */}
+      {/* Bottom Sheet Tabs & Status Bar */}
       {!isZen && viewMode !== 'pitch' && (
         <SheetTabs
           sheets={state.workbook.sheets}
           activeSheetId={activeSheet.id}
+          activeStructure={activeSheet.structure}
+          topicCount={sheetTopicCount}
+          taskDoneCount={rootRollup?.doneCount ?? 0}
+          taskTotalCount={rootRollup?.taskCount ?? 0}
+          guideDone={guideStats.done}
+          guideTotal={guideStats.total}
+          guideDismissed={onboarding.checklistDismissed}
           onSelect={(sheetId) => dispatch({ type: 'SET_ACTIVE_SHEET', sheetId })}
           onAdd={() => setModal({ kind: 'smart', tab: 'templates' })}
           onRename={(sheetId, title) => dispatch({ type: 'RENAME_SHEET', sheetId, title })}
           onDuplicate={(sheetId) => dispatch({ type: 'DUPLICATE_SHEET', sheetId })}
           onDelete={(sheetId) => dispatch({ type: 'DELETE_SHEET', sheetId })}
+          onToggleGuide={() => setGuideOpen((v) => !v)}
+        />
+      )}
+
+      {/* Right-Click Context Menu */}
+      {contextMenu && (
+        <ContextMenu
+          menu={contextMenu}
+          isRoot={contextMenu.topicId === activeSheet.rootTopic.id}
+          hasChildren={(contextTopicFound?.topic.children.length ?? 0) > 0}
+          collapsed={Boolean(contextTopicFound?.topic.collapsed)}
+          hasCopiedTopic={Boolean(state.clipboardTopic)}
+          hasCopiedStyle={Boolean(state.copiedStyle)}
+          hasTask={Boolean(contextTopicFound?.topic.task?.enabled)}
+          hasCallout={Boolean(contextTopicFound?.topic.callout)}
+          onClose={() => setContextMenu(null)}
+          onEdit={(id) => setEditingTopicId(id)}
+          onAddChild={(id) => dispatch({ type: 'ADD_CHILD', parentId: id })}
+          onAddSibling={(id) => dispatch({ type: 'ADD_SIBLING', topicId: id })}
+          onWrapParent={(id) => dispatch({ type: 'WRAP_PARENT', topicId: id })}
+          onDuplicate={(id) => dispatch({ type: 'DUPLICATE_TOPIC', topicId: id })}
+          onCopy={(id) => {
+            dispatch({ type: 'COPY_TOPIC', topicId: id });
+            showToast('Topic copied');
+          }}
+          onPaste={(id) => dispatch({ type: 'PASTE_TOPIC', parentId: id })}
+          onAddBoundary={(id) => dispatch({ type: 'ADD_BOUNDARY', topicId: id })}
+          onAddSummary={(id) => dispatch({ type: 'ADD_SUMMARY', topicId: id })}
+          onToggleCallout={(id) => handleToggleCallout(id)}
+          onToggleTask={(id) => handleToggleTask(id)}
+          onOpenEquation={() => setModal({ kind: 'equation' })}
+          onOpenAudio={() => setModal({ kind: 'audio' })}
+          onFormatPainter={(id) => handleFormatPainter(id)}
+          onToggleCollapse={(id) => dispatch({ type: 'TOGGLE_COLLAPSE', topicId: id })}
+          onDelete={(id) => dispatch({ type: 'DELETE_TOPIC', topicId: id })}
+          onAddFloating={(x, y) => dispatch({ type: 'ADD_FLOATING_TOPIC', x, y })}
+          onFitToScreen={() => cameraRef.current?.fitToScreen()}
+          onCenterRoot={() => cameraRef.current?.centerRoot()}
+          onExpandAll={(collapsed) => dispatch({ type: 'EXPAND_ALL', collapsed })}
+          onEnterZen={() => handleSetViewMode('zen')}
+        />
+      )}
+
+      {/* Getting Started Checklist Popover */}
+      {guideOpen && !isZen && viewMode !== 'pitch' && (
+        <GettingStartedPopover
+          milestones={onboarding.milestones}
+          onReplayTour={startTour}
+          onOpenShortcuts={() => setModal({ kind: 'shortcuts' })}
+          onDismissChecklist={() => {
+            setOnboarding((prev) => {
+              const next = { ...prev, checklistDismissed: true };
+              saveOnboardingState(next);
+              return next;
+            });
+          }}
+          onClose={() => setGuideOpen(false)}
         />
       )}
 
@@ -526,7 +786,36 @@ export default function App() {
         />
       )}
 
-      {/* Modals */}
+      {/* First-Use Welcome Modal */}
+      {showWelcome && !tourActive && (
+        <WelcomeModal
+          onStartTour={startTour}
+          onExplore={dismissWelcome}
+          onChooseTemplate={(templateId) => {
+            if (templateId !== 'starter') {
+              dispatch({ type: 'ADD_SHEET', sheet: createSheetFromTemplate(templateId) });
+            }
+            dismissWelcome();
+            setViewMode('map');
+          }}
+        />
+      )}
+
+      {/* 7-Step Interactive Tour */}
+      {tourActive && (
+        <OnboardingTour
+          onComplete={finishTour}
+          onSkip={finishTour}
+          onEnsureMapView={() => setViewMode('map')}
+          onOpenInspectorMap={() => {
+            setInspectorOpen(true);
+            setInspectorTab('map');
+          }}
+          onTryGantt={() => handleSetViewMode('gantt')}
+        />
+      )}
+
+      {/* Feature Modals */}
       {modal?.kind === 'equation' && selectedTopicId && (
         <EquationModal
           initialLatex={selectedTopic?.equation ?? ''}
@@ -570,6 +859,9 @@ export default function App() {
           onToast={showToast}
           onClose={() => setModal(null)}
         />
+      )}
+      {modal?.kind === 'shortcuts' && (
+        <ShortcutsModal onClose={() => setModal(null)} />
       )}
       {modal?.kind === 'password-encrypt' && (
         <PasswordModal

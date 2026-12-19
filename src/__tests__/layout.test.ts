@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { createStarterWorkbook } from '../data/sampleWorkbook';
 import { PRESET_THEMES } from '../themes/presets';
 import { computeSheetLayout } from '../layout/engine';
-import type { StructureType } from '../types/mindmap';
+import type { Rect, StructureType } from '../types/mindmap';
 
 const ALL_STRUCTURES: StructureType[] = [
   'mindmap',
@@ -14,6 +14,15 @@ const ALL_STRUCTURES: StructureType[] = [
   'fishbone',
   'matrix',
 ];
+
+function rectsOverlap(a: Rect, b: Rect, tolerance = 1): boolean {
+  return (
+    a.x < b.x + b.width - tolerance &&
+    a.x + a.width > b.x + tolerance &&
+    a.y < b.y + b.height - tolerance &&
+    a.y + a.height > b.y + tolerance
+  );
+}
 
 describe('Layout Engine', () => {
   it('produces finite coordinates and edges for all 8 structures', () => {
@@ -32,6 +41,41 @@ describe('Layout Engine', () => {
       }
       expect(Number.isFinite(layout.bounds.width)).toBe(true);
       expect(layout.bounds.width).toBeGreaterThan(100);
+    }
+  });
+
+  it('produces zero node-node and callout-node overlaps in core structures', () => {
+    const wb = createStarterWorkbook();
+    const theme = PRESET_THEMES[0];
+    const checked: StructureType[] = ['mindmap', 'org-down', 'timeline', 'fishbone', 'matrix'];
+
+    for (const structure of checked) {
+      const sheet = { ...wb.sheets[0], structure };
+      const layout = computeSheetLayout(sheet, theme);
+      const nodes = layout.orderedNodes;
+
+      // Node vs Node overlap check
+      for (let i = 0; i < nodes.length; i++) {
+        for (let j = i + 1; j < nodes.length; j++) {
+          const overlap = rectsOverlap(nodes[i], nodes[j]);
+          expect(
+            overlap,
+            `[${structure}] Overlap between "${nodes[i].topic.title}" and "${nodes[j].topic.title}"`,
+          ).toBe(false);
+        }
+      }
+
+      // Callout vs any other node overlap check
+      for (const co of layout.callouts) {
+        for (const n of nodes) {
+          if (n.id === co.topicId) continue;
+          const overlap = rectsOverlap(co, n);
+          expect(
+            overlap,
+            `[${structure}] Callout "${co.callout.text}" overlaps "${n.topic.title}"`,
+          ).toBe(false);
+        }
+      }
     }
   });
 

@@ -30,25 +30,105 @@ const SNAPSHOT_KEY = 'xmind-studio-snapshots-v1';
 const MAX_HISTORY = 100;
 const MAX_SNAPSHOTS = 30;
 
+import { DEFAULT_RAINBOW_PALETTE } from '../data/markers';
+
+export function sanitizeTopic(raw: unknown, fallbackIdPrefix = 't'): Topic {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Partial<Topic>;
+  const children = Array.isArray(obj.children) ? obj.children.map((c) => sanitizeTopic(c, 't')) : [];
+  const summaries = Array.isArray(obj.summaries)
+    ? obj.summaries
+        .filter((s) => s && typeof s === 'object' && s.summaryTopic)
+        .map((s) => ({
+          id: typeof s.id === 'string' && s.id ? s.id : uid('sum'),
+          rangeTopicIds: Array.isArray(s.rangeTopicIds) ? s.rangeTopicIds : [],
+          braceStyle: (s.braceStyle === 'bracket' || s.braceStyle === 'elbow' ? s.braceStyle : 'curly') as Summary['braceStyle'],
+          summaryTopic: sanitizeTopic(s.summaryTopic, 'sumt'),
+        }))
+    : undefined;
+  const boundaries = Array.isArray(obj.boundaries)
+    ? obj.boundaries
+        .filter((b) => b && typeof b === 'object')
+        .map((b) => ({
+          id: typeof b.id === 'string' && b.id ? b.id : uid('bnd'),
+          rangeTopicIds: Array.isArray(b.rangeTopicIds) ? b.rangeTopicIds : [],
+          title: typeof b.title === 'string' ? b.title : undefined,
+          shape: (b.shape === 'cloud' || b.shape === 'jagged' || b.shape === 'tension' ? b.shape : 'rounded') as Boundary['shape'],
+          fill: typeof b.fill === 'string' ? b.fill : 'rgba(47, 111, 237, 0.08)',
+          stroke: typeof b.stroke === 'string' ? b.stroke : '#2F6FED',
+          strokeStyle: (b.strokeStyle === 'solid' ? 'solid' : 'dashed') as Boundary['strokeStyle'],
+        }))
+    : undefined;
+
+  return {
+    ...obj,
+    id: typeof obj.id === 'string' && obj.id ? obj.id : uid(fallbackIdPrefix),
+    title: typeof obj.title === 'string' ? obj.title : 'Untitled',
+    markers: Array.isArray(obj.markers) ? obj.markers.filter((m): m is string => typeof m === 'string') : [],
+    labels: Array.isArray(obj.labels) ? obj.labels.filter((l): l is string => typeof l === 'string') : [],
+    attachments: Array.isArray(obj.attachments) ? obj.attachments : [],
+    audioNotes: Array.isArray(obj.audioNotes) ? obj.audioNotes : [],
+    children,
+    boundaries: boundaries && boundaries.length > 0 ? boundaries : undefined,
+    summaries: summaries && summaries.length > 0 ? summaries : undefined,
+  };
+}
+
+export function sanitizeWorkbook(raw: unknown): Workbook {
+  if (!raw || typeof raw !== 'object') return createStarterWorkbook();
+  const obj = raw as Partial<Workbook>;
+  if (!Array.isArray(obj.sheets) || obj.sheets.length === 0) {
+    return createStarterWorkbook();
+  }
+  const sheets: Sheet[] = obj.sheets
+    .filter((s) => s && typeof s === 'object')
+    .map((s, i) => ({
+      ...s,
+      id: typeof s.id === 'string' && s.id ? s.id : uid('sheet'),
+      title: typeof s.title === 'string' && s.title ? s.title : `Sheet ${i + 1}`,
+      structure: s.structure ?? 'mindmap',
+      themeId: typeof s.themeId === 'string' && s.themeId ? s.themeId : 'default-crisp',
+      rootTopic: sanitizeTopic(s.rootTopic, 'root'),
+      floatingTopics: Array.isArray(s.floatingTopics) ? s.floatingTopics.map((f) => sanitizeTopic(f, 'flt')) : [],
+      relationships: Array.isArray(s.relationships) ? s.relationships.filter((r) => r && r.id && r.sourceId && r.targetId) : [],
+      freePositioning: Boolean(s.freePositioning),
+      multiBranchColors: s.multiBranchColors !== false,
+      rainbowPalette: Array.isArray(s.rainbowPalette) && s.rainbowPalette.length > 0 ? s.rainbowPalette : [...DEFAULT_RAINBOW_PALETTE],
+      lineStyle: s.lineStyle ?? 'tapered',
+      numbering: s.numbering ?? 'none',
+      skipNonWorkingDays: s.skipNonWorkingDays !== false,
+    }));
+  if (sheets.length === 0) return createStarterWorkbook();
+  const activeSheetId = sheets.some((s) => s.id === obj.activeSheetId) ? (obj.activeSheetId as string) : sheets[0].id;
+  return {
+    id: typeof obj.id === 'string' && obj.id ? obj.id : uid('wb'),
+    title: typeof obj.title === 'string' && obj.title ? obj.title : 'Xmind Studio Workspace',
+    sheets,
+    activeSheetId,
+    customThemes: Array.isArray(obj.customThemes) ? obj.customThemes.filter((t) => t && t.id && t.name) : [],
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date().toISOString(),
+    passwordHint: typeof obj.passwordHint === 'string' ? obj.passwordHint : undefined,
+  };
+}
+
 export function loadWorkbookFromStorage(): Workbook {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return createStarterWorkbook();
-    const parsed = JSON.parse(raw) as Workbook;
-    if (!parsed || !Array.isArray(parsed.sheets) || parsed.sheets.length === 0) {
-      return createStarterWorkbook();
-    }
-    return parsed;
+    return sanitizeWorkbook(JSON.parse(raw));
   } catch {
     return createStarterWorkbook();
   }
 }
 
-export function saveWorkbookToStorage(workbook: Workbook): void {
+export function saveWorkbookToStorage(workbook: Workbook): { ok: boolean; quotaExceeded?: boolean } {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(workbook));
-  } catch {
-    // Ignore storage quota errors
+    return { ok: true };
+  } catch (err) {
+    const isQuota =
+      err instanceof DOMException &&
+      (err.name === 'QuotaExceededError' || err.name === 'NS_ERROR_DOM_QUOTA_REACHED' || err.code === 22);
+    return { ok: false, quotaExceeded: isQuota };
   }
 }
 
@@ -132,6 +212,8 @@ export function createInitialStudioState(workbook?: Workbook): StudioState {
 export type StudioAction =
   | { type: 'UNDO' }
   | { type: 'REDO' }
+  | { type: 'COMMIT_CHECKPOINT' }
+  | { type: 'RESET_WORKBOOK' }
   | { type: 'SELECT'; entity: SelectedEntity }
   | { type: 'SET_FILTER'; filter: ActiveFilter }
   | { type: 'LOAD_WORKBOOK'; workbook: Workbook }
@@ -156,7 +238,7 @@ export type StudioAction =
   | { type: 'DUPLICATE_TOPIC'; topicId: string }
   | { type: 'COPY_TOPIC'; topicId: string }
   | { type: 'PASTE_TOPIC'; parentId: string }
-  | { type: 'UPDATE_TOPIC'; topicId: string; patch: Partial<Topic> }
+  | { type: 'UPDATE_TOPIC'; topicId: string; patch: Partial<Topic>; transient?: boolean }
   | { type: 'UPDATE_TOPIC_STYLE'; topicId: string; patch: Partial<TopicStyleOverride>; reset?: boolean }
   | { type: 'TOGGLE_COLLAPSE'; topicId: string }
   | { type: 'EXPAND_ALL'; collapsed: boolean }
@@ -164,7 +246,7 @@ export type StudioAction =
   | { type: 'INDENT_TOPIC'; topicId: string }
   | { type: 'OUTDENT_TOPIC'; topicId: string }
   | { type: 'ADD_FLOATING_TOPIC'; x?: number; y?: number; title?: string }
-  | { type: 'UPDATE_TASK'; topicId: string; patch: Partial<TopicTask>; enable?: boolean }
+  | { type: 'UPDATE_TASK'; topicId: string; patch: Partial<TopicTask>; enable?: boolean; transient?: boolean }
   | { type: 'TOGGLE_MARKER'; topicId: string; markerId: string }
   | { type: 'ADD_LABEL'; topicId: string; label: string }
   | { type: 'REMOVE_LABEL'; topicId: string; label: string }
@@ -186,13 +268,25 @@ export type StudioAction =
   | { type: 'UPDATE_SUMMARY'; ownerId: string; summaryId: string; patch: Partial<Summary> }
   | { type: 'DELETE_SUMMARY'; ownerId: string; summaryId: string }
   | { type: 'ADD_RELATIONSHIP'; sourceId: string; targetId: string; label?: string }
-  | { type: 'UPDATE_RELATIONSHIP'; relId: string; patch: Partial<Relationship> }
+  | { type: 'UPDATE_RELATIONSHIP'; relId: string; patch: Partial<Relationship>; transient?: boolean }
   | { type: 'DELETE_RELATIONSHIP'; relId: string }
   // Bulk Find & Replace
   | { type: 'REPLACE_ALL_TEXT'; query: string; replacement: string; caseSensitive?: boolean };
 
-function commitWorkbook(state: StudioState, nextWb: Workbook, extra: Partial<StudioState> = {}): StudioState {
+function commitWorkbook(
+  state: StudioState,
+  nextWb: Workbook,
+  extra: Partial<StudioState> = {},
+  transient = false,
+): StudioState {
   nextWb.updatedAt = new Date().toISOString();
+  if (transient) {
+    return {
+      ...state,
+      workbook: nextWb,
+      ...extra,
+    };
+  }
   return {
     ...state,
     past: [...state.past.slice(-(MAX_HISTORY - 1)), state.workbook],
@@ -238,15 +332,35 @@ export function studioReducer(state: StudioState, action: StudioAction): StudioS
         future: state.future.slice(1),
       };
     }
+    case 'COMMIT_CHECKPOINT': {
+      return {
+        ...state,
+        past: [...state.past.slice(-(MAX_HISTORY - 1)), cloneDeep(state.workbook)],
+        future: [],
+      };
+    }
+    case 'RESET_WORKBOOK': {
+      const fresh = createStarterWorkbook();
+      return {
+        ...state,
+        workbook: fresh,
+        past: [],
+        future: [],
+        selected: { kind: 'topic', id: fresh.sheets[0].rootTopic.id },
+        filter: EMPTY_FILTER,
+        copiedStyle: null,
+      };
+    }
     case 'SELECT':
       return { ...state, selected: action.entity };
     case 'SET_FILTER':
       return { ...state, filter: action.filter };
     case 'LOAD_WORKBOOK': {
-      const active = getActiveSheet(action.workbook);
+      const safe = sanitizeWorkbook(cloneDeep(action.workbook));
+      const active = getActiveSheet(safe);
       return {
         ...state,
-        workbook: cloneDeep(action.workbook),
+        workbook: safe,
         past: [],
         future: [],
         selected: active ? { kind: 'topic', id: active.rootTopic.id } : null,
@@ -459,7 +573,7 @@ export function studioReducer(state: StudioState, action: StudioAction): StudioS
       const hit = findTopic(s, action.topicId);
       if (!hit) return state;
       Object.assign(hit.topic, action.patch);
-      return commitWorkbook(state, wb);
+      return commitWorkbook(state, wb, {}, action.transient);
     }
     case 'UPDATE_TOPIC_STYLE': {
       const wb = cloneDeep(state.workbook);
@@ -579,7 +693,7 @@ export function studioReducer(state: StudioState, action: StudioAction): StudioS
         }
         hit.topic.task = next;
       }
-      return commitWorkbook(state, wb);
+      return commitWorkbook(state, wb, {}, action.transient);
     }
     case 'TOGGLE_MARKER': {
       const wb = cloneDeep(state.workbook);
@@ -786,7 +900,7 @@ export function studioReducer(state: StudioState, action: StudioAction): StudioS
       const rel = s.relationships.find((r) => r.id === action.relId);
       if (!rel) return state;
       Object.assign(rel, action.patch);
-      return commitWorkbook(state, wb);
+      return commitWorkbook(state, wb, {}, action.transient);
     }
     case 'DELETE_RELATIONSHIP': {
       const wb = cloneDeep(state.workbook);

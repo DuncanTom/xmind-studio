@@ -33,7 +33,9 @@ import {
   Focus,
   ChevronDown,
   Sparkles,
-  FileText,
+  Keyboard,
+  Compass,
+  RotateCcw,
 } from 'lucide-react';
 import type { ViewMode } from '../types/mindmap';
 
@@ -79,21 +81,29 @@ interface ToolbarProps {
   onOpenHistory: () => void;
   onOpenPassword: () => void;
   onOpenFind: () => void;
+  onOpenShortcuts: () => void;
+  onStartTour: () => void;
+  onResetWorkbook: () => void;
 }
 
 export const Toolbar: React.FC<ToolbarProps> = (props) => {
   const [fileOpen, setFileOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement>(null);
+  const [insertOpen, setInsertOpen] = useState(false);
+  const fileMenuRef = useRef<HTMLDivElement>(null);
+  const insertMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const close = (e: MouseEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+      if (fileMenuRef.current && !fileMenuRef.current.contains(e.target as Node)) {
         setFileOpen(false);
       }
+      if (insertMenuRef.current && !insertMenuRef.current.contains(e.target as Node)) {
+        setInsertOpen(false);
+      }
     };
-    if (fileOpen) window.addEventListener('mousedown', close);
+    if (fileOpen || insertOpen) window.addEventListener('mousedown', close);
     return () => window.removeEventListener('mousedown', close);
-  }, [fileOpen]);
+  }, [fileOpen, insertOpen]);
 
   const views: Array<{ id: ViewMode; label: string; icon: React.ReactNode }> = [
     { id: 'map', label: 'Map', icon: <Network size={14} /> },
@@ -105,7 +115,7 @@ export const Toolbar: React.FC<ToolbarProps> = (props) => {
 
   return (
     <header className="studio-toolbar" role="banner">
-      {/* Left: Brand, File Menu, Title, Undo/Redo */}
+      {/* Left: Brand, File Menu, Title, Undo/Redo, Consolidated Insert Tools */}
       <div className="tb-group">
         <div className="tb-brand" title="Xmind Studio — All Pro & Premium Features Unlocked">
           <div className="tb-logo-mark">
@@ -118,11 +128,11 @@ export const Toolbar: React.FC<ToolbarProps> = (props) => {
           <span className="badge-pro">PRO</span>
         </div>
 
-        <div className="menu-wrap" ref={menuRef}>
+        <div className="menu-wrap" ref={fileMenuRef}>
           <button
             id="btn-file-menu"
             className="tb-btn"
-            onClick={() => setFileOpen((v) => !v)}
+            onClick={() => { setInsertOpen(false); setFileOpen((v) => !v); }}
             aria-expanded={fileOpen}
           >
             File <ChevronDown size={13} />
@@ -151,6 +161,13 @@ export const Toolbar: React.FC<ToolbarProps> = (props) => {
               </button>
               <button className="menu-item" onClick={() => { setFileOpen(false); props.onOpenPassword(); }}>
                 <Lock size={15} /> Password Protection / Lock
+              </button>
+              <div className="menu-sep" />
+              <button className="menu-item" onClick={() => { setFileOpen(false); props.onStartTour(); }}>
+                <Compass size={15} /> Restart Guided Tour
+              </button>
+              <button className="menu-item" style={{ color: '#DC2626' }} onClick={() => { setFileOpen(false); props.onResetWorkbook(); }}>
+                <RotateCcw size={15} /> Reset to Starter Workbook
               </button>
             </div>
           )}
@@ -183,15 +200,13 @@ export const Toolbar: React.FC<ToolbarProps> = (props) => {
 
         <div className="tb-divider" />
 
-        <div className="tb-group tb-insert-strip">
+        {/* High-frequency spatial tools + consolidated Insert popover */}
+        <div id="tb-insert-group" className="tb-group">
           <button className="tb-btn" title="Add Subtopic (Tab)" disabled={!props.hasSelectedTopic} onClick={props.onAddChild}>
-            <CornerDownRight size={14} /> Topic
+            <CornerDownRight size={14} /> <span className="tb-label">Topic</span>
           </button>
           <button className="tb-btn icon-only" title="Add Sibling (Enter)" disabled={!props.hasSelectedTopic} onClick={props.onAddSibling}>
             <Plus size={15} />
-          </button>
-          <button className="tb-btn icon-only" title="Add Floating Topic" onClick={props.onAddFloating}>
-            <GitBranch size={14} />
           </button>
           <button
             className={`tb-btn icon-only ${props.relMode ? 'active' : ''}`}
@@ -206,29 +221,49 @@ export const Toolbar: React.FC<ToolbarProps> = (props) => {
           <button className="tb-btn icon-only" title="Add Summary" disabled={!props.hasSelectedTopic} onClick={props.onAddSummary}>
             <Braces size={15} />
           </button>
-          <button className="tb-btn icon-only" title="Add/Remove Callout" disabled={!props.hasSelectedTopic} onClick={props.onToggleCallout}>
-            <MessageSquarePlus size={14} />
-          </button>
-          <button className="tb-btn icon-only" title="Toggle Task" disabled={!props.hasSelectedTopic} onClick={props.onToggleTask}>
-            <CheckSquare size={14} />
-          </button>
-          <button className="tb-btn icon-only" title="Insert LaTeX Equation" disabled={!props.hasSelectedTopic} onClick={props.onOpenEquation}>
-            <Sigma size={15} />
-          </button>
-          <button className="tb-btn icon-only" title="Audio Note (Record/Upload)" disabled={!props.hasSelectedTopic} onClick={props.onOpenAudio}>
-            <Mic size={14} />
-          </button>
-          <button className="tb-btn icon-only" title="Attach File" disabled={!props.hasSelectedTopic} onClick={props.onTriggerAttachment}>
-            <Paperclip size={14} />
-          </button>
-          <button className="tb-btn icon-only" title="Insert Image" disabled={!props.hasSelectedTopic} onClick={props.onTriggerImage}>
-            <ImageIcon size={14} />
-          </button>
+
+          <div className="menu-wrap" ref={insertMenuRef}>
+            <button
+              id="btn-insert-menu"
+              className={`tb-btn ${insertOpen ? 'active' : ''}`}
+              title="Insert more elements (Callout, Task, Equation, Audio, Attachment, Image)"
+              onClick={() => { setFileOpen(false); setInsertOpen((v) => !v); }}
+              aria-expanded={insertOpen}
+            >
+              <span>Insert</span> <ChevronDown size={13} />
+            </button>
+            {insertOpen && (
+              <div className="dropdown-menu">
+                <button className="menu-item" onClick={() => { setInsertOpen(false); props.onAddFloating(); }}>
+                  <GitBranch size={15} /> Floating Topic
+                </button>
+                <button className="menu-item" disabled={!props.hasSelectedTopic} onClick={() => { setInsertOpen(false); props.onToggleCallout(); }}>
+                  <MessageSquarePlus size={15} /> Callout Bubble
+                </button>
+                <button className="menu-item" disabled={!props.hasSelectedTopic} onClick={() => { setInsertOpen(false); props.onToggleTask(); }}>
+                  <CheckSquare size={15} /> Task Checkbox & Dates
+                </button>
+                <div className="menu-sep" />
+                <button className="menu-item" disabled={!props.hasSelectedTopic} onClick={() => { setInsertOpen(false); props.onOpenEquation(); }}>
+                  <Sigma size={15} /> LaTeX Equation
+                </button>
+                <button className="menu-item" disabled={!props.hasSelectedTopic} onClick={() => { setInsertOpen(false); props.onOpenAudio(); }}>
+                  <Mic size={15} /> Audio Note
+                </button>
+                <button className="menu-item" disabled={!props.hasSelectedTopic} onClick={() => { setInsertOpen(false); props.onTriggerAttachment(); }}>
+                  <Paperclip size={15} /> File Attachment
+                </button>
+                <button className="menu-item" disabled={!props.hasSelectedTopic} onClick={() => { setInsertOpen(false); props.onTriggerImage(); }}>
+                  <ImageIcon size={15} /> Image
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
       {/* Center: View Switcher */}
-      <nav className="view-switcher" aria-label="View mode">
+      <nav id="view-switcher" className="view-switcher" aria-label="View mode">
         {views.map((v) => (
           <button
             key={v.id}
@@ -263,7 +298,13 @@ export const Toolbar: React.FC<ToolbarProps> = (props) => {
           <Search size={14} />
         </button>
         <button className="tb-btn icon-only" title="Version History" onClick={props.onOpenHistory}>
-          <FileText size={14} />
+          <History size={14} />
+        </button>
+        <button id="btn-shortcuts" className="tb-btn icon-only" title="Keyboard Shortcuts (?)" onClick={props.onOpenShortcuts}>
+          <Keyboard size={14} />
+        </button>
+        <button id="btn-tour" className="tb-btn icon-only" title="Start Interactive Tour" onClick={props.onStartTour}>
+          <Compass size={14} />
         </button>
         <button className="tb-btn icon-only" title="Toggle Dark/Light UI" onClick={props.onToggleUiTheme}>
           {props.uiTheme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}

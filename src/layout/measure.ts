@@ -86,7 +86,7 @@ export function measureTopic(
   const tokens = getNodeTokens(topic, depth, theme, isFloating);
   const fontSize = topic.style?.fontSize ?? tokens.fontSize;
   const shape = topic.style?.shape ?? tokens.shape;
-  const charW = fontSize * 0.56;
+  const charW = fontSize * 0.60;
   const maxChars = depth === 0 ? 28 : depth === 1 ? 26 : 30;
 
   const displayText = numberingLabel ? `${numberingLabel} ${topic.title}` : topic.title;
@@ -130,8 +130,9 @@ export function measureTopic(
   }
   if (topic.equation?.trim()) {
     const eqW = Math.min(280, Math.max(90, topic.equation.length * 8 + 24));
+    const isTall = /\\(frac|sum|int|begin|lim|sqrt)/.test(topic.equation);
     width = Math.max(width, eqW + tokens.paddingX * 2);
-    height += 32;
+    height += isTall ? 46 : 32;
   }
   if (topic.labels.length > 0) {
     const labelTextW = topic.labels.reduce((s, l) => s + l.length * 6.5 + 16, 0);

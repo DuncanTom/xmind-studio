@@ -32,6 +32,7 @@ interface TopicNodeProps {
   onFollowTopicLink: (sheetId: string, topicId: string) => void;
   onShowNotes: (id: string, rect: { x: number; y: number }) => void;
   onPointerDownNode: (id: string, e: React.PointerEvent) => void;
+  onContextMenuNode?: (id: string, e: React.MouseEvent) => void;
 }
 
 export const TopicNode: React.FC<TopicNodeProps> = React.memo(({
@@ -49,6 +50,7 @@ export const TopicNode: React.FC<TopicNodeProps> = React.memo(({
   onFollowTopicLink,
   onShowNotes,
   onPointerDownNode,
+  onContextMenuNode,
 }) => {
   const { topic } = node;
   const tokens = getNodeTokens(topic, node.depth, theme, node.isFloating);
@@ -64,9 +66,11 @@ export const TopicNode: React.FC<TopicNodeProps> = React.memo(({
   const [playingAudioId, setPlayingAudioId] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const cancelledRef = useRef(false);
 
   useEffect(() => {
     if (editing) {
+      cancelledRef.current = false;
       setDraft(topic.title);
       requestAnimationFrame(() => {
         inputRef.current?.focus();
@@ -74,6 +78,15 @@ export const TopicNode: React.FC<TopicNodeProps> = React.memo(({
       });
     }
   }, [editing, topic.title]);
+
+  useEffect(() => {
+    return () => {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current = null;
+      }
+    };
+  }, []);
 
   const shapePath = buildShapePath(shape, 0, 0, node.width, node.height, tokens.radius);
   const sticker = topic.sticker ? STICKER_MAP.get(topic.sticker) : undefined;
@@ -118,6 +131,11 @@ export const TopicNode: React.FC<TopicNodeProps> = React.memo(({
       onDoubleClick={(e) => {
         e.stopPropagation();
         onStartEdit(node.id);
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onContextMenuNode?.(node.id, e);
       }}
     >
       {/* Shape vector background */}
@@ -212,11 +230,20 @@ export const TopicNode: React.FC<TopicNodeProps> = React.memo(({
               value={draft}
               onPointerDown={(e) => e.stopPropagation()}
               onChange={(e) => setDraft(e.target.value)}
-              onBlur={() => onCommitEdit(node.id, draft)}
+              onBlur={() => {
+                if (!cancelledRef.current) onCommitEdit(node.id, draft);
+                cancelledRef.current = false;
+              }}
               onKeyDown={(e) => {
                 e.stopPropagation();
-                if (e.key === 'Enter') onCommitEdit(node.id, draft);
-                if (e.key === 'Escape') onCancelEdit();
+                if (e.key === 'Enter') {
+                  cancelledRef.current = true;
+                  onCommitEdit(node.id, draft);
+                }
+                if (e.key === 'Escape') {
+                  cancelledRef.current = true;
+                  onCancelEdit();
+                }
               }}
             />
           ) : (

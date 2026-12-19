@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Download, LocateFixed, Maximize2, Minus, Plus, X } from 'lucide-react';
 import type {
   ActiveFilter,
+  Callout,
   MapTheme,
   Rect,
   Relationship,
@@ -13,6 +14,7 @@ import type {
 import { computeRelationshipCurve } from '../../layout/geometry';
 import { TopicNode } from './TopicNode';
 import { exportPngFile, exportSvgFile } from '../../io/exportImages';
+import type { ContextMenuState } from './ContextMenu';
 
 interface MindMapCanvasProps {
   sheet: Sheet;
@@ -34,9 +36,13 @@ interface MindMapCanvasProps {
   onFollowTopicLink: (sheetId: string, topicId: string) => void;
   onAddFloatingAt: (x: number, y: number) => void;
   onReparent: (topicId: string, newParentId: string) => void;
-  onMoveFreeOffset: (topicId: string, offset: { x: number; y: number }) => void;
+  onCheckpoint: () => void;
+  onMoveFreeOffset: (topicId: string, offset: { x: number; y: number }, transient?: boolean) => void;
   onAddRelationship: (sourceId: string, targetId: string) => void;
-  onUpdateRelationship: (relId: string, patch: Partial<Relationship>) => void;
+  onUpdateRelationship: (relId: string, patch: Partial<Relationship>, transient?: boolean) => void;
+  onUpdateCallout: (topicId: string, callout: Callout) => void;
+  onOpenContextMenu: (menu: ContextMenuState) => void;
+  onRegisterViewActions?: (actions: { fitToScreen: () => void; centerRoot: () => void }) => void;
   onToast: (msg: string) => void;
 }
 
@@ -59,22 +65,28 @@ function matchesFilter(topic: Topic, filter: ActiveFilter): boolean {
 export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
   const { sheet, layout, theme, selected, filter } = props;
   const viewportRef = useRef<HTMLDivElement>(null);
+  const miniMapRef = useRef<SVGSVGElement>(null);
   const [view, setView] = useState({ x: 0, y: 0, zoom: 1 });
+  const [vpSize, setVpSize] = useState({ w: 960, h: 640 });
   const [panning, setPanning] = useState(false);
   const [relSourceId, setRelSourceId] = useState<string | null>(null);
   const [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const [notePopover, setNotePopover] = useState<{ id: string; text: string; x: number; y: number } | null>(null);
   const [marquee, setMarquee] = useState<{ startX: number; startY: number; curX: number; curY: number } | null>(null);
   const [capturedRect, setCapturedRect] = useState<Rect | null>(null);
+  const [editingCalloutId, setEditingCalloutId] = useState<string | null>(null);
+  const [calloutDraft, setCalloutDraft] = useState('');
+  const calloutCancelRef = useRef(false);
 
   const dragRef = useRef<{
-    mode: 'pan' | 'node' | 'cp1' | 'cp2' | 'marquee';
+    mode: 'pan' | 'node' | 'cp1' | 'cp2' | 'marquee' | 'minimap';
     startClientX: number;
     startClientY: number;
     origX: number;
     origY: number;
     targetId?: string;
     moved?: boolean;
+    checkpointed?: boolean;
   } | null>(null);
 
   const fitToScreen = useCallback(() => {
@@ -84,7 +96,7 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
     const vh = vp.clientHeight;
     const { x, y, width, height } = layout.bounds;
     if (width <= 0 || height <= 0) return;
-    const zoom = Math.max(0.25, Math.min(1.15, Math.min((vw - 60) / width, (vh - 60) / height)));
+    const zoom = Math.max(0.22, Math.min(1.15, Math.min((vw - 64) / width, (vh - 64) / height)));
     const cx = x + width / 2;
     const cy = y + height / 2;
     setView({
@@ -105,14 +117,95 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
     }));
   }, [layout.nodes, sheet.rootTopic.id]);
 
-  // Fit on initial mount and sheet switch
-  const lastSheetRef = useRef<string>('');
+  // Expose camera actions to App (for Canvas Context Menu)
   useEffect(() => {
-    if (lastSheetRef.current !== sheet.id) {
-      lastSheetRef.current = sheet.id;
+    props.onRegisterViewActions?.({ fitToScreen, centerRoot });
+  }, [props.onRegisterViewActions, fitToScreen, centerRoot]);
+
+  // Track viewport size for accurate MiniMap viewport indicator
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const update = () => setVpSize({ w: vp.clientWidth || 960, h: vp.clientHeight || 640 });
+    update();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(update);
+      ro.observe(vp);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, []);
+
+  // Auto-fit on initial mount, sheet switch, AND structure change
+  const lastFitKeyRef = useRef<string>('');
+  useEffect(() => {
+    const key = `${sheet.id}::${sheet.structure}`;
+    if (lastFitKeyRef.current !== key) {
+      lastFitKeyRef.current = key;
       requestAnimationFrame(() => fitToScreen());
     }
-  }, [sheet.id, fitToScreen]);
+  }, [sheet.id, sheet.structure, fitToScreen]);
+
+  // Non-passive wheel zoom listener so preventDefault works cleanly
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = vp.getBoundingClientRect();
+      const factor = e.deltaY < 0 ? 1.09 : 0.92;
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      setView((prev) => {
+        const nextZoom = Math.max(0.18, Math.min(3.2, prev.zoom * factor));
+        const wx = (mx - prev.x) / prev.zoom;
+        const wy = (my - prev.y) / prev.zoom;
+        return {
+          zoom: nextZoom,
+          x: mx - wx * nextZoom,
+          y: my - wy * nextZoom,
+        };
+      });
+    };
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', onWheel);
+  }, []);
+
+  // Keyboard zoom shortcuts (Ctrl/Cmd + 0, +, -, =)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (e.key === '0') {
+        e.preventDefault();
+        fitToScreen();
+      } else if (e.key === '=' || e.key === '+') {
+        e.preventDefault();
+        setView((v) => {
+          const nz = Math.min(3.2, v.zoom * 1.15);
+          const cx = vpSize.w / 2;
+          const cy = vpSize.h / 2;
+          const wx = (cx - v.x) / v.zoom;
+          const wy = (cy - v.y) / v.zoom;
+          return { zoom: nz, x: cx - wx * nz, y: cy - wy * nz };
+        });
+      } else if (e.key === '-') {
+        e.preventDefault();
+        setView((v) => {
+          const nz = Math.max(0.18, v.zoom * 0.85);
+          const cx = vpSize.w / 2;
+          const cy = vpSize.h / 2;
+          const wx = (cx - v.x) / v.zoom;
+          const wy = (cy - v.y) / v.zoom;
+          return { zoom: nz, x: cx - wx * nz, y: cy - wy * nz };
+        });
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [fitToScreen, vpSize]);
 
   // Compute branch focus dimming set for ZEN mode
   const focusedSet = useMemo(() => {
@@ -145,26 +238,28 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
     [view],
   );
 
-  const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
-    const rect = viewportRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) > 0) {
-      const factor = e.deltaY < 0 ? 1.09 : 0.92;
-      const mx = e.clientX - rect.left;
-      const my = e.clientY - rect.top;
-      setView((prev) => {
-        const nextZoom = Math.max(0.18, Math.min(3.2, prev.zoom * factor));
-        const wx = (mx - prev.x) / prev.zoom;
-        const wy = (my - prev.y) / prev.zoom;
-        return {
-          zoom: nextZoom,
-          x: mx - wx * nextZoom,
-          y: my - wy * nextZoom,
-        };
-      });
-    }
-  };
+  // Minimap metrics
+  const mmW = 160;
+  const mmH = 98;
+  const mmScale = Math.min(mmW / Math.max(1, layout.bounds.width), mmH / Math.max(1, layout.bounds.height));
+
+  const panToMiniMapPoint = useCallback(
+    (clientX: number, clientY: number) => {
+      const el = miniMapRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const mx = clientX - rect.left;
+      const my = clientY - rect.top;
+      const wx = layout.bounds.x + mx / mmScale;
+      const wy = layout.bounds.y + my / mmScale;
+      setView((v) => ({
+        ...v,
+        x: vpSize.w / 2 - wx * v.zoom,
+        y: vpSize.h / 2 - wy * v.zoom,
+      }));
+    },
+    [layout.bounds, mmScale, vpSize],
+  );
 
   const handleBackgroundPointerDown = (e: React.PointerEvent) => {
     setNotePopover(null);
@@ -211,6 +306,7 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
         origY: node.topic.freeOffset?.y ?? (node.isFloating ? node.y : 0),
         targetId: id,
         moved: false,
+        checkpointed: false,
       };
     },
     [props, relSourceId, layout.nodes, sheet.rootTopic.id],
@@ -225,26 +321,40 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
 
       if (d.mode === 'pan') {
         setView((v) => ({ ...v, x: d.origX + dx, y: d.origY + dy }));
+      } else if (d.mode === 'minimap') {
+        panToMiniMapPoint(e.clientX, e.clientY);
       } else if (d.mode === 'marquee') {
         const w = screenToWorld(e.clientX, e.clientY);
         setMarquee((m) => (m ? { ...m, curX: w.x, curY: w.y } : null));
       } else if (d.mode === 'cp1' || d.mode === 'cp2') {
         if (d.targetId) {
+          if (!d.checkpointed) {
+            props.onCheckpoint();
+            d.checkpointed = true;
+          }
           const patch =
             d.mode === 'cp1'
               ? { cp1Offset: { x: d.origX + dx / view.zoom, y: d.origY + dy / view.zoom } }
               : { cp2Offset: { x: d.origX + dx / view.zoom, y: d.origY + dy / view.zoom } };
-          props.onUpdateRelationship(d.targetId, patch);
+          props.onUpdateRelationship(d.targetId, patch, true);
         }
       } else if (d.mode === 'node' && d.targetId) {
         if (Math.hypot(dx, dy) > 6) d.moved = true;
         if (!d.moved) return;
         const n = layout.nodes.get(d.targetId);
         if (sheet.freePositioning || n?.isFloating) {
-          props.onMoveFreeOffset(d.targetId, {
-            x: Math.round(d.origX + dx / view.zoom),
-            y: Math.round(d.origY + dy / view.zoom),
-          });
+          if (!d.checkpointed) {
+            props.onCheckpoint();
+            d.checkpointed = true;
+          }
+          props.onMoveFreeOffset(
+            d.targetId,
+            {
+              x: Math.round(d.origX + dx / view.zoom),
+              y: Math.round(d.origY + dy / view.zoom),
+            },
+            true,
+          );
         } else {
           // Highlight drop target under cursor
           const el = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-topic-id]') as HTMLElement | null;
@@ -288,27 +398,46 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
     };
-  }, [layout.nodes, marquee, props, screenToWorld, sheet.freePositioning, view.zoom]);
+  }, [layout.nodes, marquee, panToMiniMapPoint, props, screenToWorld, sheet.freePositioning, view.zoom]);
 
   const handleBackgroundDoubleClick = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest('[data-topic-id]')) return;
+    if ((e.target as HTMLElement).closest('.canvas-callout')) return;
     const w = screenToWorld(e.clientX, e.clientY);
     props.onAddFloatingAt(Math.round(w.x), Math.round(w.y));
   };
 
-  // Minimap transform
-  const mmW = 160;
-  const mmH = 98;
-  const mmScale = Math.min(mmW / Math.max(1, layout.bounds.width), mmH / Math.max(1, layout.bounds.height));
+  const handleBackgroundContextMenu = (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).closest('[data-topic-id]')) return;
+    e.preventDefault();
+    const w = screenToWorld(e.clientX, e.clientY);
+    props.onOpenContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      kind: 'canvas',
+      worldX: Math.round(w.x),
+      worldY: Math.round(w.y),
+    });
+  };
+
+  // Live viewport indicator rectangle inside the MiniMap
+  const vpWorldX = -view.x / view.zoom;
+  const vpWorldY = -view.y / view.zoom;
+  const vpWorldW = vpSize.w / view.zoom;
+  const vpWorldH = vpSize.h / view.zoom;
+  const mmRectX = Math.max(0, (vpWorldX - layout.bounds.x) * mmScale);
+  const mmRectY = Math.max(0, (vpWorldY - layout.bounds.y) * mmScale);
+  const mmRectW = Math.min(mmW - mmRectX, Math.max(10, vpWorldW * mmScale));
+  const mmRectH = Math.min(mmH - mmRectY, Math.max(8, vpWorldH * mmScale));
 
   return (
     <div
       ref={viewportRef}
       className={`canvas-viewport ${panning ? 'panning' : ''} ${props.relMode ? 'rel-mode' : ''} ${props.shotMode ? 'shot-mode' : ''}`}
       style={{ background: theme.canvasBg }}
-      onWheel={handleWheel}
       onPointerDown={handleBackgroundPointerDown}
       onDoubleClick={handleBackgroundDoubleClick}
+      onContextMenu={handleBackgroundContextMenu}
     >
       {/* Interactive banners */}
       {props.relMode && (
@@ -489,7 +618,6 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
               rel.lineStyle === 'dashed' ? '7 5' : rel.lineStyle === 'dotted' ? '2 4' : undefined;
             return (
               <g key={rel.id}>
-                {/* Hit target */}
                 <path
                   d={curve.path}
                   fill="none"
@@ -546,7 +674,6 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
                     </text>
                   </g>
                 )}
-                {/* Draggable Bezier handles when selected */}
                 {isSel && (
                   <>
                     <line x1={curve.start.x} y1={curve.start.y} x2={curve.cp1.x} y2={curve.cp1.y} stroke={rel.color} strokeWidth="1" opacity="0.4" />
@@ -562,6 +689,7 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
                           origX: rel.cp1Offset?.x ?? 0,
                           origY: rel.cp1Offset?.y ?? 0,
                           targetId: rel.id,
+                          checkpointed: false,
                         };
                       }}
                     />
@@ -576,6 +704,7 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
                           origX: rel.cp2Offset?.x ?? 0,
                           origY: rel.cp2Offset?.y ?? 0,
                           targetId: rel.id,
+                          checkpointed: false,
                         };
                       }}
                     />
@@ -585,7 +714,6 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
             );
           })}
 
-          {/* Marquee selection rectangle */}
           {marquee && (
             <rect
               x={Math.min(marquee.startX, marquee.curX)}
@@ -616,6 +744,10 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
                 dropTarget={dropTargetId === node.id}
                 onSelect={(id, e) => handleNodePointerDown(id, e)}
                 onPointerDownNode={handleNodePointerDown}
+                onContextMenuNode={(id, e) => {
+                  props.onSelect({ kind: 'topic', id });
+                  props.onOpenContextMenu({ x: e.clientX, y: e.clientY, kind: 'topic', topicId: id });
+                }}
                 onStartEdit={(id) => props.onSetEditingTopicId(id)}
                 onCommitEdit={props.onCommitEdit}
                 onCancelEdit={() => props.onSetEditingTopicId(null)}
@@ -632,27 +764,69 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
             );
           })}
 
-          {/* Callouts */}
-          {layout.callouts.map((co) => (
-            <div
-              key={co.id}
-              className="canvas-callout"
-              style={{
-                left: co.x,
-                top: co.y,
-                width: co.width,
-                height: co.height,
-                background: co.callout.fill ?? '#FFF7E8',
-                color: co.callout.textColor ?? '#78350F',
-              }}
-              onPointerDown={(e) => {
-                e.stopPropagation();
-                props.onSelect({ kind: 'topic', id: co.topicId });
-              }}
-            >
-              {co.callout.text}
-            </div>
-          ))}
+          {/* Callouts with inline double-click editing */}
+          {layout.callouts.map((co) => {
+            const isEditingCo = editingCalloutId === co.id;
+            const commitCallout = () => {
+              if (!calloutCancelRef.current) {
+                props.onUpdateCallout(co.topicId, {
+                  ...co.callout,
+                  text: calloutDraft.trim() || co.callout.text,
+                });
+              }
+              calloutCancelRef.current = false;
+              setEditingCalloutId(null);
+            };
+            return (
+              <div
+                key={co.id}
+                className="canvas-callout"
+                title="Double-click to edit callout"
+                style={{
+                  left: co.x,
+                  top: co.y,
+                  width: co.width,
+                  height: co.height,
+                  background: co.callout.fill ?? '#FFF7E8',
+                  color: co.callout.textColor ?? '#78350F',
+                  cursor: isEditingCo ? 'text' : 'pointer',
+                }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  props.onSelect({ kind: 'topic', id: co.topicId });
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  calloutCancelRef.current = false;
+                  setCalloutDraft(co.callout.text);
+                  setEditingCalloutId(co.id);
+                }}
+              >
+                {isEditingCo ? (
+                  <input
+                    className="topic-inline-input"
+                    style={{ fontSize: 11, padding: '1px 4px' }}
+                    autoFocus
+                    value={calloutDraft}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onChange={(e) => setCalloutDraft(e.target.value)}
+                    onBlur={commitCallout}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                      if (e.key === 'Enter') {
+                        commitCallout();
+                      } else if (e.key === 'Escape') {
+                        calloutCancelRef.current = true;
+                        setEditingCalloutId(null);
+                      }
+                    }}
+                  />
+                ) : (
+                  co.callout.text
+                )}
+              </div>
+            );
+          })}
 
           {/* Notes Popover */}
           {notePopover && (
@@ -671,10 +845,27 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
         </div>
       </div>
 
-      {/* Bottom-Right MiniMap + Zoom Controls */}
+      {/* Bottom-Right Interactive MiniMap + Zoom Controls */}
       <div className="canvas-hud" onPointerDown={(e) => e.stopPropagation()}>
-        <div className="minimap" title="Map Overview">
-          <svg width={mmW} height={mmH} viewBox={`0 0 ${mmW} ${mmH}`}>
+        <div className="minimap" title="Click or drag to pan">
+          <svg
+            ref={miniMapRef}
+            width={mmW}
+            height={mmH}
+            viewBox={`0 0 ${mmW} ${mmH}`}
+            style={{ cursor: 'pointer', display: 'block' }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              dragRef.current = {
+                mode: 'minimap',
+                startClientX: e.clientX,
+                startClientY: e.clientY,
+                origX: 0,
+                origY: 0,
+              };
+              panToMiniMapPoint(e.clientX, e.clientY);
+            }}
+          >
             {layout.edges.map((e) => (
               <line
                 key={e.id}
@@ -699,23 +890,34 @@ export const MindMapCanvas: React.FC<MindMapCanvasProps> = (props) => {
                 opacity={selected?.kind === 'topic' && selected.id === n.id ? 1 : 0.72}
               />
             ))}
+            <rect
+              x={mmRectX}
+              y={mmRectY}
+              width={mmRectW}
+              height={mmRectH}
+              rx="2"
+              fill="rgba(47, 111, 237, 0.1)"
+              stroke="#2F6FED"
+              strokeWidth="1.2"
+              style={{ pointerEvents: 'none' }}
+            />
           </svg>
         </div>
         <div className="zoom-controls">
-          <button className="tb-btn icon-only" style={{ height: 24, width: 24 }} title="Zoom Out" onClick={() => setView((v) => ({ ...v, zoom: Math.max(0.18, v.zoom * 0.85) }))}>
+          <button className="tb-btn icon-only" style={{ height: 24, width: 24 }} title="Zoom Out (Ctrl+-)" onClick={() => setView((v) => ({ ...v, zoom: Math.max(0.18, v.zoom * 0.85) }))}>
             <Minus size={13} />
           </button>
           <span className="zoom-readout" title="Reset to 100%" onClick={() => setView((v) => ({ ...v, zoom: 1 }))}>
             {Math.round(view.zoom * 100)}%
           </span>
-          <button className="tb-btn icon-only" style={{ height: 24, width: 24 }} title="Zoom In" onClick={() => setView((v) => ({ ...v, zoom: Math.min(3.2, v.zoom * 1.15) }))}>
+          <button className="tb-btn icon-only" style={{ height: 24, width: 24 }} title="Zoom In (Ctrl++)" onClick={() => setView((v) => ({ ...v, zoom: Math.min(3.2, v.zoom * 1.15) }))}>
             <Plus size={13} />
           </button>
           <div className="tb-divider" style={{ height: 14, margin: '0 2px' }} />
           <button className="tb-btn icon-only" style={{ height: 24, width: 24 }} title="Center Root Topic" onClick={centerRoot}>
             <LocateFixed size={13} />
           </button>
-          <button className="tb-btn icon-only" style={{ height: 24, width: 24 }} title="Fit Map to Screen" onClick={fitToScreen}>
+          <button className="tb-btn icon-only" style={{ height: 24, width: 24 }} title="Fit Map to Screen (Ctrl+0)" onClick={fitToScreen}>
             <Maximize2 size={13} />
           </button>
         </div>

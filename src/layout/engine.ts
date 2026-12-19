@@ -176,29 +176,33 @@ function measureHorizontalSubtreeHeight(ctx: LayoutContext, topic: Topic, depth:
   const selfSz = getSize(ctx, topic, depth);
   const calloutPad = estimateCalloutHeight(topic);
   const selfTotal = selfSz.h + calloutPad;
+  const boundaryPad = !topic.collapsed && topic.boundaries?.length ? 36 : 0;
   if (topic.collapsed || topic.children.length === 0) return selfTotal;
   const override = depth >= 1 ? topic.structureOverride : undefined;
   if (override === 'org-down') {
-    return Math.max(selfTotal, measureOrgSubtreeSize(ctx, topic, depth).h);
+    return Math.max(selfTotal, measureOrgSubtreeSize(ctx, topic, depth).h) + boundaryPad;
   }
   if (override === 'tree-right') {
     let total = selfTotal;
     for (const c of topic.children) {
       total += V_GAP * 0.75 + measureHorizontalSubtreeHeight(ctx, c, depth + 1);
     }
-    return total;
+    return total + boundaryPad;
   }
   let sum = 0;
   topic.children.forEach((c, i) => {
     if (i > 0) sum += V_GAP;
     sum += measureHorizontalSubtreeHeight(ctx, c, depth + 1);
   });
-  return Math.max(selfTotal, sum);
+  return Math.max(selfTotal, sum + boundaryPad);
 }
 
 function measureOrgSubtreeSize(ctx: LayoutContext, topic: Topic, depth: number): SizeBox {
   const selfSz = getSize(ctx, topic, depth);
-  if (topic.collapsed || topic.children.length === 0) return selfSz;
+  const calloutPad = estimateCalloutHeight(topic);
+  const selfW = selfSz.w;
+  const selfH = selfSz.h + calloutPad;
+  if (topic.collapsed || topic.children.length === 0) return { w: selfW, h: selfH };
   let totalW = 0;
   let maxH = 0;
   topic.children.forEach((c, i) => {
@@ -208,8 +212,8 @@ function measureOrgSubtreeSize(ctx: LayoutContext, topic: Topic, depth: number):
     maxH = Math.max(maxH, cs.h);
   });
   return {
-    w: Math.max(selfSz.w, totalW),
-    h: selfSz.h + ORG_V_GAP + maxH,
+    w: Math.max(selfW, totalW),
+    h: selfH + ORG_V_GAP + maxH,
   };
 }
 
@@ -286,13 +290,14 @@ function layoutOrgSubtree(
   branchColor: string,
 ): LayoutNode {
   const sz = getSize(ctx, topic, depth);
+  const calloutPad = estimateCalloutHeight(topic);
   const node = addNode(
     ctx,
     topic,
     parent ? parent.id : null,
     depth,
     centerX - sz.w / 2,
-    topY,
+    topY + calloutPad,
     'bottom',
     branchIndex,
     branchColor,
@@ -331,6 +336,7 @@ function layoutTreeChildren(
 
   for (const child of topic.children) {
     const sz = getSize(ctx, child, depth + 1);
+    const calloutPad = estimateCalloutHeight(child);
     const childColor = depth === 0 ? pickBranchColor(ctx.sheet, ctx.theme, child, branchIndex, branchColor) : branchColor;
     const node = addNode(
       ctx,
@@ -338,7 +344,7 @@ function layoutTreeChildren(
       parentNode.id,
       depth + 1,
       childX,
-      cursorY,
+      cursorY + calloutPad,
       'right',
       branchIndex,
       childColor,
@@ -366,7 +372,7 @@ function layoutTreeChildren(
     if (!child.collapsed && child.children.length > 0) {
       cursorY = layoutTreeChildren(ctx, child, node, depth + 1, branchIndex, childColor);
     } else {
-      cursorY += sz.h + V_GAP * 0.7;
+      cursorY += calloutPad + sz.h + V_GAP * 0.7;
     }
   }
   return cursorY;
@@ -378,7 +384,7 @@ function layoutTimeline(ctx: LayoutContext) {
   const rootNode = addNode(ctx, root, null, 0, -rootSz.w / 2, -rootSz.h / 2, 'center', -1, ctx.theme.branchColors[0], 'timeline');
   if (root.collapsed || root.children.length === 0) return;
 
-  const spacing = 240;
+  const spacing = 260;
   let cursorX = rootNode.x + rootNode.width + 90;
   const spineY = 0;
 
@@ -386,9 +392,11 @@ function layoutTimeline(ctx: LayoutContext) {
     const color = pickBranchColor(ctx.sheet, ctx.theme, child, i, ctx.theme.branchColors[0]);
     const isTop = i % 2 === 0;
     const sz = getSize(ctx, child, 1);
-    const nodeY = isTop ? spineY - 76 - sz.h : spineY + 76;
+    const childCalloutPad = estimateCalloutHeight(child);
+    const nodeY = isTop ? spineY - 78 - sz.h : spineY + 78 + childCalloutPad;
     const node = addNode(ctx, child, rootNode.id, 1, cursorX, nodeY, isTop ? 'top' : 'bottom', i, color, 'timeline');
 
+    let colMaxW = sz.w;
     const stemY = isTop ? node.y + node.height : node.y;
     ctx.edges.push({
       id: `e_${rootNode.id}_${node.id}`,
@@ -407,13 +415,15 @@ function layoutTimeline(ctx: LayoutContext) {
       isFilled: false,
     });
 
-    // Stack children vertically outward from milestone
+    // Stack children vertically outward from milestone with callout clearance
     if (!child.collapsed && child.children.length > 0) {
-      let cy = isTop ? node.y - 14 : node.y + node.height + 14;
+      let cy = isTop ? node.y - 16 - childCalloutPad : node.y + node.height + 16;
       child.children.forEach((sub) => {
         const sSz = getSize(ctx, sub, 2);
-        const sy = isTop ? cy - sSz.h : cy;
+        const sCallout = estimateCalloutHeight(sub);
+        const sy = isTop ? cy - sSz.h : cy + sCallout;
         const subNode = addNode(ctx, sub, node.id, 2, node.x + 12, sy, isTop ? 'top' : 'bottom', i, color, 'timeline');
+        colMaxW = Math.max(colMaxW, sSz.w + 16);
         addEdge(
           ctx,
           node,
@@ -426,11 +436,11 @@ function layoutTimeline(ctx: LayoutContext) {
           'horizontal',
           'elbow',
         );
-        cy = isTop ? sy - 10 : sy + sSz.h + 10;
+        cy = isTop ? sy - 14 - sCallout : sy + sSz.h + 14;
       });
     }
 
-    cursorX += Math.max(spacing, sz.w + 76);
+    cursorX += Math.max(spacing, colMaxW + 58);
   });
 
   ctx.spineLines.push({
@@ -454,7 +464,9 @@ function layoutFishbone(ctx: LayoutContext) {
   if (root.collapsed || root.children.length === 0) return;
 
   let maxSubW = 0;
+  let maxBoneW = 0;
   root.children.forEach((bone) => {
+    maxBoneW = Math.max(maxBoneW, getSize(ctx, bone, 1).w);
     if (!bone.collapsed) {
       bone.children.forEach((sub) => {
         maxSubW = Math.max(maxSubW, getSize(ctx, sub, 2).w);
@@ -463,7 +475,7 @@ function layoutFishbone(ctx: LayoutContext) {
   });
 
   const pairs = Math.ceil(root.children.length / 2);
-  const ribSpacing = Math.max(320, maxSubW + 170);
+  const ribSpacing = Math.max(360, maxSubW + 190, Math.round(maxBoneW * 0.7) + 190);
   const minSpineX = headX - pairs * ribSpacing - 90;
 
   ctx.spineLines.push({
@@ -475,17 +487,44 @@ function layoutFishbone(ctx: LayoutContext) {
     width: 4,
   });
 
+  const SUB_GAP = 16;
+
   root.children.forEach((bone, i) => {
     const color = pickBranchColor(ctx.sheet, ctx.theme, bone, i, ctx.theme.branchColors[0]);
     const isTop = i % 2 === 0;
     const pairIdx = Math.floor(i / 2);
     const attachX = headX - 95 - pairIdx * ribSpacing;
-    const tipX = attachX - 95;
-    const boneCount = bone.collapsed ? 0 : bone.children.length;
-    const maxCallout = bone.collapsed
-      ? 0
-      : bone.children.reduce((m, s) => Math.max(m, estimateCalloutHeight(s)), 0);
-    const ribH = Math.max(180, boneCount * 68 + 80 + maxCallout);
+    const subItems = bone.collapsed ? [] : bone.children;
+
+    // Cumulative vertical slot heights based on real topic + callout + boundary padding
+    const slotHeights = subItems.map((s) => getSize(ctx, s, 2).h + estimateCalloutHeight(s));
+    const extraBefore = subItems.map(() => 0);
+    const extraAfter = subItems.map(() => 0);
+    if (bone.boundaries?.length && subItems.length > 0) {
+      for (const b of bone.boundaries) {
+        const idxs = b.rangeTopicIds
+          .map((id) => subItems.findIndex((s) => s.id === id))
+          .filter((idx) => idx >= 0);
+        if (idxs.length > 0) {
+          const minIdx = Math.min(...idxs);
+          const maxIdx = Math.max(...idxs);
+          const labelPad = b.title ? 16 : 0;
+          if (isTop) {
+            // Top ribs grow upward: maxIdx is highest (boundary top/label extends above it)
+            extraBefore[minIdx] += 14;
+            extraAfter[maxIdx] += 22 + labelPad;
+          } else {
+            // Bottom ribs grow downward: minIdx is highest (boundary top/label extends above it)
+            extraBefore[minIdx] += 22 + labelPad;
+            extraAfter[maxIdx] += 14;
+          }
+        }
+      }
+    }
+    const totalExtra = extraBefore.reduce((s, v, idx) => s + v + extraAfter[idx], 0);
+    const totalSubH = slotHeights.reduce((sum, h, idx) => sum + h + (idx > 0 ? SUB_GAP : 0), 0) + totalExtra;
+    const ribH = Math.max(185, totalSubH + 74);
+    const tipX = attachX - Math.max(96, Math.round(ribH * 0.34));
     const tipY = isTop ? spineY - ribH : spineY + ribH;
 
     const sz = getSize(ctx, bone, 1);
@@ -510,13 +549,19 @@ function layoutFishbone(ctx: LayoutContext) {
       isFilled: false,
     });
 
-    // Sub-causes branching horizontally into the rib
-    if (!bone.collapsed && bone.children.length > 0) {
-      bone.children.forEach((sub, j) => {
-        const t = (j + 1) / (bone.children.length + 1);
-        const rx = attachX + (tipX - attachX) * t;
-        const ry = spineY + (tipY - spineY) * t;
+    // Sub-causes branching horizontally into the rib with zero vertical overlap
+    if (subItems.length > 0) {
+      let distFromSpine = 34;
+      subItems.forEach((sub, j) => {
+        distFromSpine += extraBefore[j];
         const sSz = getSize(ctx, sub, 2);
+        const sCallout = estimateCalloutHeight(sub);
+        const slotH = slotHeights[j];
+        // Center of the subtopic box inside its reserved slot (leaving callout room above)
+        const centerOffset = distFromSpine + (isTop ? sSz.h / 2 : sCallout + sSz.h / 2);
+        const t = Math.max(0.08, Math.min(0.92, centerOffset / ribH));
+        const rx = attachX + (tipX - attachX) * t;
+        const ry = isTop ? spineY - centerOffset : spineY + centerOffset;
         const subNode = addNode(ctx, sub, boneNode.id, 2, rx - sSz.w - 28, ry - sSz.h / 2, 'left', i, color, 'fishbone');
         ctx.edges.push({
           id: `e_${boneNode.id}_${subNode.id}`,
@@ -534,6 +579,7 @@ function layoutFishbone(ctx: LayoutContext) {
           path: `M ${rx} ${ry} L ${subNode.x + subNode.width} ${subNode.cy}`,
           isFilled: false,
         });
+        distFromSpine += slotH + extraAfter[j] + SUB_GAP;
       });
     }
   });
@@ -543,8 +589,19 @@ function layoutMatrix(ctx: LayoutContext) {
   const root = ctx.sheet.rootTopic;
   const rootSz = getSize(ctx, root, 0);
   const cols = root.children.length <= 4 ? 2 : 3;
-  const colW = 310;
-  const gap = 22;
+
+  // Dynamic column width so wide topics and equations never overflow matrix cards
+  let maxItemW = 250;
+  root.children.forEach((cell) => {
+    maxItemW = Math.max(maxItemW, getSize(ctx, cell, 1).w);
+    if (!cell.collapsed) {
+      cell.children.forEach((sub) => {
+        maxItemW = Math.max(maxItemW, getSize(ctx, sub, 2).w + 16);
+      });
+    }
+  });
+  const colW = Math.max(310, Math.min(440, maxItemW + 52));
+  const gap = 24;
   const totalW = cols * colW + (cols - 1) * gap;
   const rootNode = addNode(ctx, root, null, 0, -rootSz.w / 2, -rootSz.h / 2 - 40, 'center', -1, ctx.theme.branchColors[0], 'matrix');
 
@@ -563,18 +620,20 @@ function layoutMatrix(ctx: LayoutContext) {
     const cx = startX + col * (colW + gap);
     const color = pickBranchColor(ctx.sheet, ctx.theme, cell, i, ctx.theme.branchColors[0]);
     const sz = getSize(ctx, cell, 1);
-    const cellNode = addNode(ctx, cell, rootNode.id, 1, cx + 12, rowTopY + 12, 'bottom', i, color, 'matrix');
+    const cellCallout = estimateCalloutHeight(cell);
+    const cellNode = addNode(ctx, cell, rootNode.id, 1, cx + 14, rowTopY + 14 + cellCallout, 'bottom', i, color, 'matrix');
 
     let subY = cellNode.y + cellNode.height + 14;
     if (!cell.collapsed) {
       cell.children.forEach((sub) => {
         const sSz = getSize(ctx, sub, 2);
-        const subNode = addNode(ctx, sub, cellNode.id, 2, cx + 24, subY, 'bottom', i, color, 'matrix');
-        addEdge(ctx, cellNode, subNode, cx + 14, subNode.cy, subNode.x, subNode.cy, color, 'horizontal', 'straight');
-        subY += sSz.h + 10;
+        const sCallout = estimateCalloutHeight(sub);
+        const subNode = addNode(ctx, sub, cellNode.id, 2, cx + 26, subY + sCallout, 'bottom', i, color, 'matrix');
+        addEdge(ctx, cellNode, subNode, cx + 16, subNode.cy, subNode.x, subNode.cy, color, 'horizontal', 'straight');
+        subY += sCallout + sSz.h + 12;
       });
     }
-    const cardH = Math.max(sz.h + 44, subY - rowTopY + 12);
+    const cardH = Math.max(sz.h + cellCallout + 44, subY - rowTopY + 12);
     rowMaxH = Math.max(rowMaxH, cardH);
 
     // Subtle visual card container using boundary

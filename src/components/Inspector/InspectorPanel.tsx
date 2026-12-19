@@ -38,7 +38,7 @@ import { collectAllTopics, collectSheetFacets, findTopic } from '../../store/tre
 import { computeTaskRollups } from '../../utils/dates';
 import { EMPTY_FILTER } from '../../store/workbookStore';
 
-type Tab = 'style' | 'map' | 'task' | 'notes' | 'filter';
+export type InspectorTab = 'style' | 'map' | 'task' | 'notes' | 'filter';
 
 interface InspectorPanelProps {
   workbook: Workbook;
@@ -46,6 +46,8 @@ interface InspectorPanelProps {
   theme: MapTheme;
   selected: SelectedEntity;
   filter: ActiveFilter;
+  activeTab?: InspectorTab;
+  onTabChange?: (tab: InspectorTab) => void;
   onSetFilter: (f: ActiveFilter) => void;
   onUpdateSheet: (patch: Partial<Sheet>) => void;
   onUpdateTopic: (id: string, patch: Partial<Topic>) => void;
@@ -88,7 +90,12 @@ const COLOR_SWATCHES = ['#FFFFFF', '#F8FAFC', '#181C24', '#E84335', '#2F6FED', '
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = (props) => {
   const { sheet, selected, theme, workbook, filter } = props;
-  const [tab, setTab] = useState<Tab>('map');
+  const [internalTab, setInternalTab] = useState<InspectorTab>('map');
+  const tab = props.activeTab ?? internalTab;
+  const setTab = (next: InspectorTab) => {
+    setInternalTab(next);
+    props.onTabChange?.(next);
+  };
   const [labelDraft, setLabelDraft] = useState('');
 
   const selectedTopic = useMemo(() => {
@@ -282,7 +289,7 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = (props) => {
     );
   }
 
-  const tabs: Array<{ id: Tab; label: string; icon: React.ReactNode }> = [
+  const tabs: Array<{ id: InspectorTab; label: string; icon: React.ReactNode }> = [
     { id: 'style', label: 'Style', icon: <Palette size={13} /> },
     { id: 'map', label: 'Map', icon: <LayoutGrid size={13} /> },
     { id: 'task', label: 'Task', icon: <CheckSquare size={13} /> },
@@ -837,6 +844,51 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = (props) => {
                   </button>
                 </div>
               </div>
+
+              {selectedTopic.callout && (
+                <div className="insp-section">
+                  <div className="insp-title">
+                    <span>Callout Bubble</span>
+                    <button
+                      className="sheet-action"
+                      title="Remove callout"
+                      onClick={() => props.onUpdateTopic(selectedTopic.id, { callout: undefined })}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                  <input
+                    className="insp-input"
+                    value={selectedTopic.callout.text}
+                    onChange={(e) =>
+                      props.onUpdateTopic(selectedTopic.id, {
+                        callout: { ...selectedTopic.callout!, text: e.target.value },
+                      })
+                    }
+                    placeholder="Callout text..."
+                  />
+                  <div className="swatch-row">
+                    {[
+                      { bg: '#FFF7E8', fg: '#78350F' },
+                      { bg: '#DBEAFE', fg: '#1E3A8A' },
+                      { bg: '#DCFCE7', fg: '#14532D' },
+                      { bg: '#FEE2E2', fg: '#7F1D1D' },
+                      { bg: '#F1F5F9', fg: '#1E293B' },
+                    ].map((sw) => (
+                      <button
+                        key={sw.bg}
+                        className={`swatch ${selectedTopic.callout?.fill === sw.bg ? 'active' : ''}`}
+                        style={{ background: sw.bg }}
+                        onClick={() =>
+                          props.onUpdateTopic(selectedTopic.id, {
+                            callout: { ...selectedTopic.callout!, fill: sw.bg, textColor: sw.fg },
+                          })
+                        }
+                      />
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {selectedTopic.image && (
                 <div className="insp-section">
