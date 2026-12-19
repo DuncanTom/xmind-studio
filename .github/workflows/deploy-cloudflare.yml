@@ -46,7 +46,7 @@ jobs:
 
       - name: Apply D1 database migrations
         if: steps.check_cf.outputs.configured == 'true'
-        run: npx wrangler d1 migrations apply xmind-studio-db --remote
+        run: npx wrangler d1 migrations apply xmind-rep --remote
 
       - name: Deploy Cloudflare Worker + Static Assets
         if: steps.check_cf.outputs.configured == 'true'

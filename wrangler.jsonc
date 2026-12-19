@@ -11,8 +11,8 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_name": "xmind-studio-db",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_name": "xmind-rep",
+      "database_id": "9a7e3c70-f82d-426d-b8c0-f592672bfc53",
       "migrations_dir": "migrations"
     }
   ]

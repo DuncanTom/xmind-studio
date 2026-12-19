@@ -49,7 +49,7 @@ npm run build
 
 1. **Create the D1 database** and copy the returned `database_id` into `wrangler.jsonc`:
    ```bash
-   npx wrangler d1 create xmind-studio-db
+   npx wrangler d1 create xmind-rep
    ```
 2. **Apply database migrations**:
    ```bash
