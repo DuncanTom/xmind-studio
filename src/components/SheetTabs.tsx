@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { CheckSquare, Compass, Copy, Plus, X } from 'lucide-react';
+import { AlertTriangle, CheckSquare, Cloud, CloudOff, Compass, Copy, Loader2, Plus, X } from 'lucide-react';
 import type { Sheet, StructureType } from '../types/mindmap';
+import type { SyncStatus } from '../api/cloudClient';
 
 const STRUCTURE_LABELS: Record<StructureType, string> = {
   mindmap: 'Mind Map',
@@ -13,6 +14,15 @@ const STRUCTURE_LABELS: Record<StructureType, string> = {
   matrix: 'Matrix',
 };
 
+const SYNC_LABELS: Record<SyncStatus, string> = {
+  local: 'Local',
+  syncing: 'Syncing…',
+  saved: 'Cloud · Saved',
+  conflict: 'Conflict',
+  error: 'Sync Error',
+  offline: 'Offline',
+};
+
 interface SheetTabsProps {
   sheets: Sheet[];
   activeSheetId: string;
@@ -23,12 +33,14 @@ interface SheetTabsProps {
   guideDone: number;
   guideTotal: number;
   guideDismissed: boolean;
+  syncStatus: SyncStatus;
   onSelect: (id: string) => void;
   onAdd: () => void;
   onRename: (id: string, title: string) => void;
   onDuplicate: (id: string) => void;
   onDelete: (id: string) => void;
   onToggleGuide: () => void;
+  onOpenCloud: () => void;
 }
 
 export const SheetTabs: React.FC<SheetTabsProps> = ({
@@ -41,12 +53,14 @@ export const SheetTabs: React.FC<SheetTabsProps> = ({
   guideDone,
   guideTotal,
   guideDismissed,
+  syncStatus,
   onSelect,
   onAdd,
   onRename,
   onDuplicate,
   onDelete,
   onToggleGuide,
+  onOpenCloud,
 }) => {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
@@ -54,6 +68,13 @@ export const SheetTabs: React.FC<SheetTabsProps> = ({
   const commit = () => {
     if (editingId && draft.trim()) onRename(editingId, draft.trim());
     setEditingId(null);
+  };
+
+  const renderSyncIcon = () => {
+    if (syncStatus === 'syncing') return <Loader2 size={11} className="spin-icon" />;
+    if (syncStatus === 'conflict' || syncStatus === 'error') return <AlertTriangle size={11} />;
+    if (syncStatus === 'offline') return <CloudOff size={11} />;
+    return <Cloud size={11} />;
   };
 
   return (
@@ -128,6 +149,19 @@ export const SheetTabs: React.FC<SheetTabsProps> = ({
             <CheckSquare size={11} /> {taskDoneCount}/{taskTotalCount}
           </span>
         )}
+        <button
+          id="btn-cloud-status"
+          className={`cloud-status-pill ${syncStatus}`}
+          onClick={onOpenCloud}
+          title={
+            syncStatus === 'local'
+              ? 'Stored locally — click to sign in & sync with Cloudflare D1'
+              : `Cloud sync status: ${SYNC_LABELS[syncStatus]} — click to open Cloud Workbooks`
+          }
+        >
+          {renderSyncIcon()}
+          <span>{SYNC_LABELS[syncStatus]}</span>
+        </button>
         <button
           id="btn-guide-pill"
           className={`guide-pill ${!guideDismissed && guideDone < guideTotal ? 'highlight' : ''}`}

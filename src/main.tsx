@@ -6,6 +6,7 @@ import './styles/app.css';
 import './styles/canvas.css';
 import './styles/views.css';
 import './styles/onboarding.css';
+import './styles/cloud.css';
 import './styles/print.css';
 import App from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';

@@ -28,6 +28,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Build production bundle
+        env:
+          VITE_STATIC_ONLY: 'true'
         run: npm run build
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

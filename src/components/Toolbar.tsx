@@ -36,8 +36,11 @@ import {
   Keyboard,
   Compass,
   RotateCcw,
+  Cloud,
+  User,
 } from 'lucide-react';
 import type { ViewMode } from '../types/mindmap';
+import type { AuthUser } from '../api/cloudClient';
 
 interface ToolbarProps {
   workbookTitle: string;
@@ -60,6 +63,9 @@ interface ToolbarProps {
   hasCopiedStyle: boolean;
   onFormatPainter: () => void;
   hasPasswordHint: boolean;
+  // Cloud account
+  cloudUser: AuthUser | null;
+  onOpenAccount: () => void;
   // Insert actions
   onAddChild: () => void;
   onAddSibling: () => void;
@@ -139,6 +145,10 @@ export const Toolbar: React.FC<ToolbarProps> = (props) => {
           </button>
           {fileOpen && (
             <div className="dropdown-menu">
+              <button className="menu-item" onClick={() => { setFileOpen(false); props.onOpenAccount(); }}>
+                <Cloud size={15} /> {props.cloudUser ? 'Cloud Workbooks & Account…' : 'Sign In / Cloud Sync…'}
+              </button>
+              <div className="menu-sep" />
               <button className="menu-item" onClick={() => { setFileOpen(false); props.onOpenTemplates(); }}>
                 <FilePlus2 size={15} /> New from Template...
               </button>
@@ -311,6 +321,22 @@ export const Toolbar: React.FC<ToolbarProps> = (props) => {
         </button>
         <button id="btn-export-hub" className="tb-btn primary" onClick={props.onOpenExport}>
           <Download size={14} /> Export
+        </button>
+        <button
+          id="btn-account"
+          className={`account-btn ${props.cloudUser ? 'signed-in' : ''}`}
+          title={
+            props.cloudUser
+              ? `${props.cloudUser.name} (${props.cloudUser.email}) — Cloud Workbooks`
+              : 'Sign in or create account for Cloudflare sync'
+          }
+          onClick={props.onOpenAccount}
+        >
+          {props.cloudUser ? (
+            (props.cloudUser.name || props.cloudUser.email).trim().slice(0, 2).toUpperCase()
+          ) : (
+            <User size={14} />
+          )}
         </button>
         <button
           className={`tb-btn icon-only ${props.inspectorOpen ? 'active' : ''}`}

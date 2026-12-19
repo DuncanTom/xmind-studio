@@ -5,9 +5,13 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && tsc --noEmit -p tsconfig.worker.json && vite build",
     "preview": "vite preview",
-    "test": "vitest"
+    "test": "vitest",
+    "cf:migrate:local": "wrangler d1 migrations apply xmind-studio-db --local",
+    "cf:migrate:remote": "wrangler d1 migrations apply xmind-studio-db --remote",
+    "cf:dev": "wrangler dev --local --ip 127.0.0.1 --port 8787",
+    "cf:deploy": "npm run build && wrangler deploy"
   },
   "dependencies": {
     "jszip": "^3.10.1",
@@ -17,6 +21,7 @@
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
     "@types/katex": "^0.16.7",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
@@ -24,6 +29,7 @@
     "jsdom": "^25.0.1",
     "typescript": "^5.7.2",
     "vite": "^6.0.3",
-    "vitest": "^2.1.8"
+    "vitest": "^2.1.8",
+    "wrangler": "^4.176.0"
   }
 }

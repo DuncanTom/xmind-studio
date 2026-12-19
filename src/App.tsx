@@ -3,9 +3,11 @@ import { Check, Upload } from 'lucide-react';
 import type { EncryptedEnvelope, MapTheme, ViewMode } from './types/mindmap';
 import {
   createInitialStudioState,
+  sanitizeWorkbook,
   saveWorkbookToStorage,
   studioReducer,
 } from './store/workbookStore';
+import { loadLocalPreferences, saveLocalPreferences } from './store/preferences';
 import { countTopicsInSheet, findTopic } from './store/treeHelpers';
 import {
   countCompletedMilestones,
@@ -15,13 +17,23 @@ import {
   type OnboardingMilestones,
   type OnboardingState,
 } from './store/onboarding';
+import {
+  cloudClient,
+  CloudApiError,
+  isStaticOnlyBuild,
+  type AuthProviders,
+  type AuthUser,
+  type CloudWorkbookSummary,
+  type SessionResponse,
+  type SyncStatus,
+} from './api/cloudClient';
 import { computeTaskRollups, todayIso, addCalendarDays } from './utils/dates';
 import { resolveTheme } from './themes/presets';
 import { computeSheetLayout } from './layout/engine';
 import { importFile } from './io/importDocuments';
 import { importXmindFromBuffer } from './io/xmindFormat';
-import { uid } from './utils/ids';
-import { createSheetFromTemplate } from './data/sampleWorkbook';
+import { cloneDeep, uid } from './utils/ids';
+import { createSheetFromTemplate, createStarterWorkbook } from './data/sampleWorkbook';
 
 import { Toolbar } from './components/Toolbar';
 import { SheetTabs } from './components/SheetTabs';
@@ -42,6 +54,8 @@ import { PasswordModal } from './components/Modals/PasswordModal';
 import { SmartImportModal } from './components/Modals/SmartImportModal';
 import { FindReplaceBar } from './components/Modals/FindReplaceBar';
 import { ShortcutsModal } from './components/Modals/ShortcutsModal';
+import { AuthModal } from './components/Modals/AuthModal';
+import { CloudLibraryModal } from './components/Modals/CloudLibraryModal';
 
 import { WelcomeModal } from './components/Onboarding/WelcomeModal';
 import { OnboardingTour } from './components/Onboarding/OnboardingTour';
@@ -50,7 +64,7 @@ import { GettingStartedPopover } from './components/Onboarding/GettingStartedPop
 export default function App() {
   const [state, dispatch] = useReducer(studioReducer, undefined, () => createInitialStudioState());
   const [viewMode, setViewMode] = useState<ViewMode>('map');
-  const [uiTheme, setUiTheme] = useState<'light' | 'dark'>('light');
+  const [uiTheme, setUiTheme] = useState<'light' | 'dark'>(() => loadLocalPreferences().uiTheme);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('map');
   const [editingTopicId, setEditingTopicId] = useState<string | null>(null);
@@ -68,6 +82,16 @@ export default function App() {
   const [tourActive, setTourActive] = useState(false);
   const [guideOpen, setGuideOpen] = useState(false);
 
+  // Cloud persistence & authentication state
+  const staticOnly = useMemo(() => isStaticOnlyBuild(), []);
+  const [cloudAvailable, setCloudAvailable] = useState(!staticOnly);
+  const [cloudUser, setCloudUser] = useState<AuthUser | null>(null);
+  const [authProviders, setAuthProviders] = useState<AuthProviders>({ email: true, github: false, google: false });
+  const [cloudWorkbooks, setCloudWorkbooks] = useState<CloudWorkbookSummary[]>([]);
+  const [cloudLoading, setCloudLoading] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>('local');
+  const [authError, setAuthError] = useState<string | null>(null);
+
   // Modals
   const [modal, setModal] = useState<
     | null
@@ -77,6 +101,8 @@ export default function App() {
     | { kind: 'export' }
     | { kind: 'history' }
     | { kind: 'shortcuts' }
+    | { kind: 'auth' }
+    | { kind: 'cloud-library' }
     | { kind: 'password-encrypt' }
     | { kind: 'password-decrypt'; envelope: EncryptedEnvelope }
     | { kind: 'smart'; tab: 'templates' | 'text' }
@@ -89,10 +115,155 @@ export default function App() {
   const cameraRef = useRef<{ fitToScreen: () => void; centerRoot: () => void } | null>(null);
   const dragCounterRef = useRef(0);
   const quotaWarnedRef = useRef(false);
+  const cloudRevisionRef = useRef<number | undefined>(undefined);
+  const conflictWorkbookRef = useRef<typeof state.workbook | null>(null);
+  const skipNextCloudSaveRef = useRef(false);
+  const prefsReadyRef = useRef(false);
+  const latestWorkbookRef = useRef(state.workbook);
+  latestWorkbookRef.current = state.workbook;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
   }, []);
+
+  const refreshCloudWorkbooks = useCallback(async () => {
+    setCloudLoading(true);
+    try {
+      const res = await cloudClient.listWorkbooks();
+      setCloudWorkbooks(res.workbooks);
+      return res.workbooks;
+    } catch {
+      return [];
+    } finally {
+      setCloudLoading(false);
+    }
+  }, []);
+
+  const hydrateCloudSession = useCallback(
+    async (session: SessionResponse, isNewUser = false) => {
+      if (!session.authenticated || !session.user) {
+        setCloudUser(null);
+        setSyncStatus('local');
+        cloudRevisionRef.current = undefined;
+        return;
+      }
+
+      setCloudUser(session.user);
+      setAuthProviders(session.providers);
+      setAuthError(null);
+      conflictWorkbookRef.current = null;
+
+      if (session.preferences) {
+        const nextTheme = session.preferences.uiTheme === 'dark' ? 'dark' : 'light';
+        setUiTheme(nextTheme);
+        saveLocalPreferences({ uiTheme: nextTheme });
+        if (session.preferences.onboarding) {
+          setOnboarding((prev) => {
+            const merged: OnboardingState = {
+              welcomeDismissed: Boolean(session.preferences?.onboarding?.welcomeDismissed ?? prev.welcomeDismissed),
+              tourCompleted: Boolean(session.preferences?.onboarding?.tourCompleted ?? prev.tourCompleted),
+              checklistDismissed: Boolean(session.preferences?.onboarding?.checklistDismissed ?? prev.checklistDismissed),
+              milestones: {
+                ...prev.milestones,
+                ...(session.preferences?.onboarding?.milestones ?? {}),
+              },
+            };
+            saveOnboardingState(merged);
+            return merged;
+          });
+          if (session.preferences.onboarding.welcomeDismissed) {
+            setShowWelcome(false);
+          }
+        }
+      }
+
+      const list = await refreshCloudWorkbooks();
+      if (isNewUser || list.length === 0) {
+        setSyncStatus('syncing');
+        try {
+          const saved = await cloudClient.saveWorkbook(latestWorkbookRef.current, undefined, true);
+          cloudRevisionRef.current = saved.revision;
+          setCloudWorkbooks([saved]);
+          setSyncStatus('saved');
+          showToast('Synced your workspace to Cloudflare D1!');
+        } catch {
+          setSyncStatus('error');
+        }
+      } else {
+        const targetId =
+          (session.preferences?.activeWorkbookId &&
+            list.some((w) => w.id === session.preferences?.activeWorkbookId)
+            ? session.preferences.activeWorkbookId
+            : null) ?? list[0].id;
+        try {
+          const full = await cloudClient.getWorkbook(targetId);
+          skipNextCloudSaveRef.current = true;
+          cloudRevisionRef.current = full.revision;
+          dispatch({ type: 'LOAD_WORKBOOK', workbook: sanitizeWorkbook(full.workbook) });
+          setSyncStatus('saved');
+        } catch {
+          setSyncStatus('error');
+        }
+      }
+      prefsReadyRef.current = true;
+    },
+    [refreshCloudWorkbooks, showToast],
+  );
+
+  // Persist UI theme locally
+  useEffect(() => {
+    saveLocalPreferences({ uiTheme });
+  }, [uiTheme]);
+
+  // Bootstrap cloud session on mount (skipped cleanly on static-only GitHub Pages builds)
+  useEffect(() => {
+    if (staticOnly) {
+      setCloudAvailable(false);
+      return;
+    }
+    const params = new URLSearchParams(window.location.search);
+    const authParam = params.get('auth');
+    const authErrParam = params.get('auth_error');
+    if (authParam || authErrParam) {
+      params.delete('auth');
+      params.delete('auth_error');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+
+    if (authErrParam) {
+      const messages: Record<string, string> = {
+        github_not_configured: 'GitHub OAuth is not configured on this Worker yet.',
+        google_not_configured: 'Google OAuth is not configured on this Worker yet.',
+        oauth_failed: 'OAuth sign-in failed or expired. Please try again.',
+      };
+      setAuthError(messages[authErrParam] ?? 'Authentication failed. Please try again.');
+      setModal({ kind: 'auth' });
+    }
+
+    let cancelled = false;
+    cloudClient
+      .getSession()
+      .then((session) => {
+        if (cancelled) return;
+        setCloudAvailable(true);
+        setAuthProviders(session.providers);
+        if (session.authenticated && session.user) {
+          void hydrateCloudSession(session, false);
+          if (authParam === 'ok') showToast(`Signed in as ${session.user.name}`);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setCloudAvailable(false);
+          setSyncStatus('local');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [staticOnly, hydrateCloudSession, showToast]);
 
   const recordMilestone = useCallback((key: keyof OnboardingMilestones) => {
     setOnboarding((prev) => markMilestone(prev, key));
@@ -130,7 +301,7 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
-  // Persist workbook automatically with quota safety warning
+  // Persist workbook automatically in localStorage with quota safety warning
   useEffect(() => {
     const t = setTimeout(() => {
       const res = saveWorkbookToStorage(state.workbook);
@@ -143,6 +314,201 @@ export default function App() {
     }, 280);
     return () => clearTimeout(t);
   }, [state.workbook, showToast]);
+
+  // Debounced cloud auto-save to Cloudflare D1 when signed in
+  useEffect(() => {
+    if (!cloudUser) return;
+    if (skipNextCloudSaveRef.current) {
+      skipNextCloudSaveRef.current = false;
+      return;
+    }
+    if (syncStatus === 'conflict') return;
+
+    const wb = state.workbook;
+    const t = setTimeout(async () => {
+      setSyncStatus('syncing');
+      try {
+        const saved = await cloudClient.saveWorkbook(wb, cloudRevisionRef.current);
+        cloudRevisionRef.current = saved.revision;
+        setSyncStatus('saved');
+        setCloudWorkbooks((prev) => {
+          const others = prev.filter((item) => item.id !== saved.id);
+          return [saved, ...others];
+        });
+      } catch (err) {
+        if (err instanceof CloudApiError && err.status === 409) {
+          conflictWorkbookRef.current = sanitizeWorkbook(err.data?.workbook);
+          setSyncStatus('conflict');
+          showToast('Cloud sync conflict — open Cloud Workbooks to resolve.');
+        } else if (err instanceof CloudApiError && err.status === 401) {
+          setCloudUser(null);
+          setSyncStatus('local');
+          showToast('Session expired — please sign in again.');
+        } else if (!navigator.onLine) {
+          setSyncStatus('offline');
+        } else {
+          setSyncStatus('error');
+        }
+      }
+    }, 900);
+    return () => clearTimeout(t);
+  }, [state.workbook, cloudUser, syncStatus, showToast]);
+
+  // Debounced preferences sync to Cloudflare D1 when signed in
+  useEffect(() => {
+    if (!cloudUser || !prefsReadyRef.current) return;
+    const t = setTimeout(() => {
+      void cloudClient
+        .savePreferences({
+          uiTheme,
+          activeWorkbookId: state.workbook.id,
+          onboarding,
+        })
+        .catch(() => {
+          // Non-fatal preference sync error
+        });
+    }, 900);
+    return () => clearTimeout(t);
+  }, [cloudUser, uiTheme, state.workbook.id, onboarding]);
+
+  const handleOpenAccount = useCallback(() => {
+    if (cloudUser) {
+      void refreshCloudWorkbooks();
+      setModal({ kind: 'cloud-library' });
+    } else {
+      setAuthError(null);
+      setModal({ kind: 'auth' });
+    }
+  }, [cloudUser, refreshCloudWorkbooks]);
+
+  const handleOpenCloudWorkbook = useCallback(
+    async (id: string) => {
+      try {
+        setSyncStatus('syncing');
+        const full = await cloudClient.getWorkbook(id);
+        skipNextCloudSaveRef.current = true;
+        cloudRevisionRef.current = full.revision;
+        conflictWorkbookRef.current = null;
+        dispatch({ type: 'LOAD_WORKBOOK', workbook: sanitizeWorkbook(full.workbook) });
+        setSyncStatus('saved');
+        setModal(null);
+        showToast(`Opened "${full.title}"`);
+      } catch {
+        setSyncStatus('error');
+        showToast('Failed to load cloud workbook.');
+      }
+    },
+    [showToast],
+  );
+
+  const handleCreateCloudWorkbook = useCallback(
+    async (kind: 'blank' | 'starter' | 'copy') => {
+      if (!cloudUser) return;
+      const now = new Date().toISOString();
+      const wb =
+        kind === 'copy'
+          ? { ...cloneDeep(state.workbook), id: uid('wb'), title: `${state.workbook.title} (Copy)`, updatedAt: now }
+          : kind === 'starter'
+          ? { ...createStarterWorkbook(), id: uid('wb'), title: 'New Launch Roadmap', updatedAt: now }
+          : {
+              id: uid('wb'),
+              title: 'Untitled Mind Map',
+              sheets: [createSheetFromTemplate('blank')],
+              activeSheetId: '',
+              customThemes: [],
+              updatedAt: now,
+            };
+      if (!wb.activeSheetId && wb.sheets[0]) {
+        wb.activeSheetId = wb.sheets[0].id;
+      }
+      try {
+        setSyncStatus('syncing');
+        const saved = await cloudClient.saveWorkbook(wb, undefined, true);
+        skipNextCloudSaveRef.current = true;
+        cloudRevisionRef.current = saved.revision;
+        conflictWorkbookRef.current = null;
+        dispatch({ type: 'LOAD_WORKBOOK', workbook: wb });
+        setCloudWorkbooks((prev) => [saved, ...prev.filter((w) => w.id !== saved.id)]);
+        setSyncStatus('saved');
+        setModal(null);
+        showToast(`Created "${wb.title}" in Cloudflare D1`);
+      } catch {
+        setSyncStatus('error');
+        showToast('Failed to create cloud workbook.');
+      }
+    },
+    [cloudUser, state.workbook, showToast],
+  );
+
+  const handleDeleteCloudWorkbook = useCallback(
+    async (id: string) => {
+      try {
+        await cloudClient.deleteWorkbook(id);
+        const remaining = cloudWorkbooks.filter((w) => w.id !== id);
+        setCloudWorkbooks(remaining);
+        if (state.workbook.id === id) {
+          if (remaining.length > 0) {
+            await handleOpenCloudWorkbook(remaining[0].id);
+          } else {
+            cloudRevisionRef.current = undefined;
+            const starter = createStarterWorkbook();
+            dispatch({ type: 'LOAD_WORKBOOK', workbook: starter });
+          }
+        }
+        showToast('Deleted cloud workbook.');
+      } catch {
+        showToast('Failed to delete cloud workbook.');
+      }
+    },
+    [cloudWorkbooks, state.workbook.id, handleOpenCloudWorkbook, showToast],
+  );
+
+  const handleResolveConflictUseCloud = useCallback(async () => {
+    try {
+      const full = conflictWorkbookRef.current
+        ? await cloudClient.getWorkbook(state.workbook.id)
+        : await cloudClient.getWorkbook(state.workbook.id);
+      skipNextCloudSaveRef.current = true;
+      cloudRevisionRef.current = full.revision;
+      conflictWorkbookRef.current = null;
+      dispatch({ type: 'LOAD_WORKBOOK', workbook: sanitizeWorkbook(full.workbook) });
+      setSyncStatus('saved');
+      showToast('Loaded latest cloud version.');
+    } catch {
+      showToast('Failed to fetch cloud version.');
+    }
+  }, [state.workbook.id, showToast]);
+
+  const handleResolveConflictKeepLocal = useCallback(async () => {
+    try {
+      setSyncStatus('syncing');
+      const saved = await cloudClient.saveWorkbook(state.workbook, undefined, true);
+      cloudRevisionRef.current = saved.revision;
+      conflictWorkbookRef.current = null;
+      setSyncStatus('saved');
+      setCloudWorkbooks((prev) => [saved, ...prev.filter((w) => w.id !== saved.id)]);
+      showToast('Cloud overwritten with your local version.');
+    } catch {
+      setSyncStatus('error');
+      showToast('Failed to overwrite cloud version.');
+    }
+  }, [state.workbook, showToast]);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await cloudClient.logout();
+    } catch {
+      // Clear local session state even if network fails
+    }
+    prefsReadyRef.current = false;
+    cloudRevisionRef.current = undefined;
+    conflictWorkbookRef.current = null;
+    setCloudUser(null);
+    setCloudWorkbooks([]);
+    setSyncStatus('local');
+    setModal(null);
+    showToast('Signed out — continuing in local mode.');
+  }, [showToast]);
 
   const activeSheet = useMemo(
     () => state.workbook.sheets.find((s) => s.id === state.workbook.activeSheetId) ?? state.workbook.sheets[0],
@@ -517,6 +883,8 @@ export default function App() {
           hasCopiedStyle={Boolean(state.copiedStyle)}
           onFormatPainter={() => handleFormatPainter()}
           hasPasswordHint={Boolean(state.workbook.passwordHint)}
+          cloudUser={cloudUser}
+          onOpenAccount={handleOpenAccount}
           onAddChild={() => selectedTopicId && dispatch({ type: 'ADD_CHILD', parentId: selectedTopicId })}
           onAddSibling={() => selectedTopicId && dispatch({ type: 'ADD_SIBLING', topicId: selectedTopicId })}
           onAddFloating={() => dispatch({ type: 'ADD_FLOATING_TOPIC' })}
@@ -701,12 +1069,14 @@ export default function App() {
           guideDone={guideStats.done}
           guideTotal={guideStats.total}
           guideDismissed={onboarding.checklistDismissed}
+          syncStatus={syncStatus}
           onSelect={(sheetId) => dispatch({ type: 'SET_ACTIVE_SHEET', sheetId })}
           onAdd={() => setModal({ kind: 'smart', tab: 'templates' })}
           onRename={(sheetId, title) => dispatch({ type: 'RENAME_SHEET', sheetId, title })}
           onDuplicate={(sheetId) => dispatch({ type: 'DUPLICATE_SHEET', sheetId })}
           onDelete={(sheetId) => dispatch({ type: 'DELETE_SHEET', sheetId })}
           onToggleGuide={() => setGuideOpen((v) => !v)}
+          onOpenCloud={handleOpenAccount}
         />
       )}
 
@@ -855,8 +1225,39 @@ export default function App() {
       {modal?.kind === 'history' && (
         <VersionHistoryModal
           workbook={state.workbook}
+          cloudUser={cloudUser}
           onRestore={(wb) => dispatch({ type: 'LOAD_WORKBOOK', workbook: wb })}
           onToast={showToast}
+          onClose={() => setModal(null)}
+        />
+      )}
+      {modal?.kind === 'auth' && (
+        <AuthModal
+          cloudAvailable={cloudAvailable}
+          providers={authProviders}
+          initialError={authError}
+          onAuthenticated={(session, isNewUser) => {
+            void hydrateCloudSession(session, isNewUser);
+          }}
+          onClose={() => setModal(null)}
+        />
+      )}
+      {modal?.kind === 'cloud-library' && cloudUser && (
+        <CloudLibraryModal
+          user={cloudUser}
+          workbooks={cloudWorkbooks}
+          activeWorkbookId={state.workbook.id}
+          syncStatus={syncStatus}
+          loading={cloudLoading}
+          onRefresh={() => void refreshCloudWorkbooks()}
+          onOpenWorkbook={(id) => void handleOpenCloudWorkbook(id)}
+          onDeleteWorkbook={(id) => void handleDeleteCloudWorkbook(id)}
+          onCreateBlank={() => void handleCreateCloudWorkbook('blank')}
+          onCreateStarter={() => void handleCreateCloudWorkbook('starter')}
+          onSaveCopy={() => void handleCreateCloudWorkbook('copy')}
+          onResolveConflictUseCloud={() => void handleResolveConflictUseCloud()}
+          onResolveConflictKeepLocal={() => void handleResolveConflictKeepLocal()}
+          onLogout={() => void handleLogout()}
           onClose={() => setModal(null)}
         />
       )}
