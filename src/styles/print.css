@@ -1,0 +1,15 @@
+@media print {
+  .studio-toolbar,
+  .inspector-panel,
+  .sheet-bar,
+  .canvas-hud,
+  .find-bar,
+  .zen-pill,
+  .zen-hints {
+    display: none !important;
+  }
+  html, body, #root, .studio-root, .studio-body, .studio-main {
+    overflow: visible !important;
+    height: auto !important;
+  }
+}

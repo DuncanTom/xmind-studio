@@ -1,0 +1,89 @@
+:root {
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-serif: 'Newsreader', Georgia, serif;
+
+  --brand: #E84335;
+  --brand-hover: #D43426;
+  --brand-soft: rgba(232, 67, 53, 0.1);
+  --accent-blue: #2F6FED;
+  --accent-green: #139A72;
+  --accent-amber: #D97706;
+
+  /* Light studio chrome */
+  --chrome-bg: #FFFFFF;
+  --chrome-surface: #F4F5F7;
+  --chrome-hover: #ECEEF2;
+  --chrome-border: #E2E5EB;
+  --chrome-text: #181C24;
+  --chrome-muted: #646D7E;
+  --chrome-subtle: #949CAB;
+  --chrome-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px rgba(15, 23, 42, 0.06);
+  --modal-shadow: 0 24px 64px rgba(15, 23, 42, 0.22), 0 2px 6px rgba(15, 23, 42, 0.08);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --toolbar-h: 50px;
+  --sheetbar-h: 36px;
+  --inspector-w: 296px;
+}
+
+[data-ui-theme='dark'] {
+  --chrome-bg: #171A20;
+  --chrome-surface: #20242D;
+  --chrome-hover: #2A2F3B;
+  --chrome-border: #2E3440;
+  --chrome-text: #F1F5F9;
+  --chrome-muted: #9AA4B2;
+  --chrome-subtle: #6B7585;
+  --chrome-shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 12px 32px rgba(0, 0, 0, 0.45);
+  --modal-shadow: 0 28px 72px rgba(0, 0, 0, 0.65);
+  --brand-soft: rgba(232, 67, 53, 0.18);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body, #root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--font-sans);
+  color: var(--chrome-text);
+  background: var(--chrome-surface);
+  -webkit-font-smoothing: antialiased;
+  font-size: 13px;
+}
+
+button, input, textarea, select {
+  font-family: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.3);
+  border-radius: 99px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.5);
+}
